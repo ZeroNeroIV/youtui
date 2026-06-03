@@ -86,6 +86,13 @@ impl InvidiousClient {
         }
     }
 
+    pub fn with_client(base_url: &str, client: Client) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            client,
+        }
+    }
+
     pub async fn search(&self, query: &str) -> Result<Vec<Video>, InvidiousError> {
         let url = format!("{}/api/v1/search?q={}&type=video", self.base_url, urlencoding(query));
         let resp = self.client.get(&url).send().await?;

@@ -60,10 +60,6 @@ impl crate::player::Player for MpvPlayer {
     async fn seek(&self, secs: i64) {
         self.seek(secs).await
     }
-
-    async fn set_volume(&self, delta: i64) {
-        self.set_volume(delta).await
-    }
 }
 
 impl MpvPlayer {
@@ -74,11 +70,10 @@ impl MpvPlayer {
         piped_url: Option<&str>,
     ) -> Self {
         info!("Creating MpvPlayer with invidious: {:?}, piped: {:?}", invidious_url, piped_url);
-        
-        // Use settings URLs, fall back to defaults if not provided
+
         let inv_url = invidious_url.unwrap_or("https://invidious.snopyta.org");
         let pip_url = piped_url.unwrap_or("https://pipedapi.kavin.rocks");
-        
+
         Self {
             inner: std::sync::Arc::new(MpvPlayerInner {
                 process: Mutex::new(None),
@@ -98,7 +93,7 @@ impl MpvPlayer {
     pub async fn is_available() -> bool {
         info!("Detecting media player...");
         path::print_detection_report();
-        
+
         if let Some(path) = path::get_player_path("mpv") {
             info!("Found mpv at: {:?}", path);
             let result = tokio::process::Command::new(&path)
@@ -106,7 +101,7 @@ impl MpvPlayer {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
-            
+
             match result {
                 Ok(_) => {
                     info!("mpv is ready");
@@ -182,7 +177,7 @@ impl MpvPlayer {
         extra_args: Vec<String>,
     ) -> Result<(), String> {
         let args_refs: Vec<&str> = extra_args.iter().map(|s| s.as_str()).collect();
-        self.run_mpv(&url, quality, format, loop_playback, &args_refs).await?;
+        self.spawn_mpv(&url, quality, format, loop_playback, &args_refs).await?;
 
         let inner = self.inner.clone();
         let url_clone = url.clone();
@@ -195,10 +190,10 @@ impl MpvPlayer {
             let mut rx = inner.notification_tx.subscribe();
             let mut provider_index = 0;
             let start = std::time::Instant::now();
-            
+
             let invidious_url = inner.invidious_url.clone();
             let piped_url = inner.piped_url.clone();
-            
+
             let providers: Vec<Box<dyn crate::api::providers::StreamProvider>> = vec![
                 Box::new(crate::api::providers::YtdlpProvider),
                 Box::new(crate::api::providers::InvidiousProvider { 
@@ -210,7 +205,7 @@ impl MpvPlayer {
             ];
 
             info!("Waiting for failure notification...");
-            
+
             while let Ok(notification) = rx.recv().await {
                 if let PlaybackNotification::Failure(err) = notification {
                     warn!("Playback failed: {}", err);
@@ -238,7 +233,7 @@ impl MpvPlayer {
                                 info!("Got stream URL from {}: {}", provider_name, stream_url);
                                 let args_refs: Vec<&str> = args_clone.iter().map(|s| s.as_str()).collect();
                                 let player = MpvPlayer { inner: inner.clone() };
-                                if let Err(e) = player.run_mpv(&stream_url, &quality_clone, &format_clone, loop_playback, &args_refs).await {
+                                if let Err(e) = player.spawn_mpv(&stream_url, &quality_clone, &format_clone, loop_playback, &args_refs).await {
                                     error!("Fallback failed: {}", e);
                                 } else {
                                     info!("SUCCESS - playing with stream URL");
@@ -262,120 +257,21 @@ impl MpvPlayer {
                     break;
                 }
             }
-            
+
             info!("Fallback manager finished after {:?}", start.elapsed());
         });
 
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_mpv_internal(
-        inner: &std::sync::Arc<MpvPlayerInner>,
-        url: &str,
-        quality: &str,
-        format: &str,
-        loop_playback: bool,
-        extra_args: &[&str],
-        _playback_ended_tx: tokio::sync::mpsc::Sender<()>,
-        _notification_tx: broadcast::Sender<PlaybackNotification>,
-    ) -> Result<(), String> {
-        let path = path::get_player_path("mpv")
-            .ok_or_else(|| "mpv binary not found. Run with --detect-players to see available players.".to_string())?;
-
-        {
-            let mut process = inner.process.lock().await;
-            if let Some(mut child) = process.take() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-        }
-
-        let sock = make_socket_path();
-        {
-            let mut sp = inner.socket_path.lock().await;
-            *sp = Some(sock.clone());
-        }
-
-        let mut cmd = tokio::process::Command::new(&path);
-
-        cmd.arg("--keep-open=no");
-        cmd.arg(format!("--input-ipc-server={}", sock));
-        if let Some(mpris) = find_mpris_script() {
-            cmd.arg(format!("--script={}", mpris));
-        }
-
-        if loop_playback {
-            cmd.arg("--loop");
-        }
-
-        let quality_arg = if format == "mp3" {
-            "bestaudio/best".to_string()
-        } else {
-            format!("bestvideo[height<={}]+bestaudio/best[height<={}]", quality, quality)
-        };
-        cmd.arg(format!("--ytdl-format={}", quality_arg));
-
-        for arg in extra_args {
-            cmd.arg(arg);
-        }
-
-        if url.is_empty() {
-            return Err("Invalid or empty URL specified for playback".to_string());
-        }
-
-        info!("Playing URL: {} with {:?}", url, path);
-        cmd.arg(url);
-        
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to start mpv at {:?}: {}. Is mpv installed?", path, e))?;
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        if let Some(stdout) = stdout {
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    debug!("[mpv stdout] {}", line);
-                }
-            });
-        }
-
-        if let Some(stderr) = stderr {
-            let inner = inner.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    debug!("[mpv stderr] {}", line);
-                    if line.contains("Failed to open") || line.contains("[ytdl_hook] ERROR") || line.contains("ERROR") {
-                        warn!("Detected failure in mpv stderr");
-                        let _ = inner.notification_tx.send(PlaybackNotification::Failure(line));
-                    }
-                }
-            });
-        }
-
-        {
-            let mut process = inner.process.lock().await;
-            *process = Some(child);
-        }
-
-        Ok(())
-    }
-
-    async fn run_mpv(
+    async fn spawn_mpv(
         &self,
         url: &str,
         quality: &str,
         format: &str,
         loop_playback: bool,
-        extra_args: &[&str]) -> Result<(), String> {
+        extra_args: &[&str],
+    ) -> Result<(), String> {
         let path = path::get_player_path("mpv")
             .ok_or_else(|| "mpv binary not found. Run with --detect-players to see available players.".to_string())?;
 
@@ -389,21 +285,17 @@ impl MpvPlayer {
 
         let mut cmd = tokio::process::Command::new(&path);
 
-        // Exit immediately when video ends (don't wait for user input)
-        // Use --keep-open=no instead of --quit-after-end for better compatibility
         cmd.arg("--keep-open=no");
         cmd.arg(format!("--input-ipc-server={}", sock));
         if let Some(mpris) = find_mpris_script() {
             cmd.arg(format!("--script={}", mpris));
         }
-        
+
         if loop_playback {
             cmd.arg("--loop");
         }
 
-        // Build yt-dlp format based on format setting
         let quality_arg = if format == "mp3" {
-            // Extract audio only for mp3
             "bestaudio/best".to_string()
         } else {
             format!("bestvideo[height<={}]+bestaudio/best[height<={}]", quality, quality)
@@ -420,7 +312,7 @@ impl MpvPlayer {
 
         info!("Playing URL: {} with {:?}", url, path);
         cmd.arg(url);
-        
+
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -468,27 +360,27 @@ impl MpvPlayer {
                     if let Some(child) = process.as_mut() {
                         match child.try_wait() {
                             Ok(Some(status)) => {
-                            *process = None;
-                            if status.code() == Some(2) {
-                                debug!("mpv exited with code 2 (playback completed)");
+                                *process = None;
+                                if status.code() == Some(2) {
+                                    debug!("mpv exited with code 2 (playback completed)");
+                                }
+                                let mut queue = inner.queue.lock().await;
+                                if !queue.is_empty() {
+                                    let next_url = queue.remove(0);
+                                    drop(queue);
+                                    let quality = inner.quality.lock().await.clone();
+                                    let format = inner.format.lock().await.clone();
+                                    let loop_playback = *inner.loop_playback.lock().await;
+                                    debug!("Playing next video from queue: {}", next_url);
+                                    let player = MpvPlayer { inner: inner.clone() };
+                                    tokio::spawn(async move {
+                                        let _ = player.spawn_mpv_process_only(&next_url, &quality, &format, loop_playback).await;
+                                    });
+                                    continue;
+                                }
+                                let _ = tx.send(()).await;
+                                break;
                             }
-                            let mut queue = inner.queue.lock().await;
-                            if !queue.is_empty() {
-                                let next_url = queue.remove(0);
-                                drop(queue);
-                                let quality = inner.quality.lock().await.clone();
-                                let format = inner.format.lock().await.clone();
-                                let loop_playback = *inner.loop_playback.lock().await;
-                                let inner_clone = inner.clone();
-                                debug!("Playing next video from queue: {}", next_url);
-                                tokio::spawn(async move {
-                                    let _ = Self::run_mpv_internal(&inner_clone, &next_url, &quality, &format, loop_playback, &[], inner_clone.playback_ended_tx.clone(), inner_clone.notification_tx.clone()).await;
-                                });
-                                continue;
-                            }
-                            let _ = tx.send(()).await;
-                            break;
-                        }
                             Ok(None) => {}
                             Err(e) => {
                                 debug!("Error waiting for mpv: {}", e);
@@ -508,6 +400,52 @@ impl MpvPlayer {
         Ok(())
     }
 
+    /// Lightweight spawn for queue continuation — skips stop() and poll loop.
+    async fn spawn_mpv_process_only(
+        &self,
+        url: &str,
+        quality: &str,
+        format: &str,
+        loop_playback: bool,
+    ) -> Result<(), String> {
+        let path = path::get_player_path("mpv")
+            .ok_or_else(|| "mpv binary not found.".to_string())?;
+
+        let sock = make_socket_path();
+        {
+            let mut sp = self.inner.socket_path.lock().await;
+            *sp = Some(sock.clone());
+        }
+
+        let mut cmd = tokio::process::Command::new(&path);
+        cmd.arg("--keep-open=no");
+        cmd.arg(format!("--input-ipc-server={}", sock));
+        if let Some(mpris) = find_mpris_script() {
+            cmd.arg(format!("--script={}", mpris));
+        }
+        if loop_playback {
+            cmd.arg("--loop");
+        }
+        let quality_arg = if format == "mp3" {
+            "bestaudio/best".to_string()
+        } else {
+            format!("bestvideo[height<={}]+bestaudio/best[height<={}]", quality, quality)
+        };
+        cmd.arg(format!("--ytdl-format={}", quality_arg));
+        cmd.arg(url);
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+
+        let child = cmd.spawn()
+            .map_err(|e| format!("Failed to start mpv: {}", e))?;
+
+        let mut process = self.inner.process.lock().await;
+        *process = Some(child);
+
+        Ok(())
+    }
+
     pub async fn toggle_pause(&self) {
         if let Some(sock) = self.inner.socket_path.lock().await.clone() {
             tokio::task::spawn_blocking(move || {
@@ -519,13 +457,6 @@ impl MpvPlayer {
     pub async fn seek(&self, secs: i64) {
         if let Some(sock) = self.inner.socket_path.lock().await.clone() {
             let payload = format!("{{\"command\":[\"seek\",{},\"relative\"]}}", secs);
-            tokio::task::spawn_blocking(move || send_ipc_blocking(&sock, &payload));
-        }
-    }
-
-    pub async fn set_volume(&self, delta: i64) {
-        if let Some(sock) = self.inner.socket_path.lock().await.clone() {
-            let payload = format!("{{\"command\":[\"add\",\"volume\",{}]}}", delta);
             tokio::task::spawn_blocking(move || send_ipc_blocking(&sock, &payload));
         }
     }
@@ -578,8 +509,6 @@ fn extract_video_id(url: &str) -> Option<String> {
     None
 }
 
-
-
 fn make_socket_path() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now()
@@ -598,8 +527,6 @@ fn send_ipc_blocking(sock: &str, payload: &str) {
     }
 }
 
-/// Locate the mpv-mpris script (.so) so hardware/media keys (headset
-/// play/pause/next) can control mpv via MPRIS. Returns None if not installed.
 fn find_mpris_script() -> Option<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let candidates = [

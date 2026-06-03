@@ -1,6 +1,9 @@
-use crate::db::connection::Filterable;
+use crate::domain::filter::Filterable;
+use crate::domain::playback::PlaylistCategory;
+use crate::domain::video;
 use crate::download::downloader::{DownloadProgress, Downloader};
 use crate::error::AppError;
+use crate::ports::repositories::{HistoryRepository, SavedRepository, PlaylistRepository};
 use crate::ui::components;
 use crate::ui::theme::Theme;
 use crossterm::{
@@ -13,12 +16,14 @@ use crossterm::{
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, ListState, Padding, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, ListState, Paragraph, Wrap},
     Terminal,
 };
 use std::io;
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum AppMode {
@@ -91,6 +96,13 @@ pub enum DownloadBarState {
     Failed,
 }
 
+#[derive(Debug, Clone)]
+pub struct SelectedVideo {
+    pub video_id: String,
+    pub title: String,
+    pub channel: Option<String>,
+}
+
 #[derive(PartialEq, Eq, Clone, Copy, Default)]
 pub enum PlaybackState {
     #[default]
@@ -107,7 +119,6 @@ pub struct App {
     pub app_state: crate::config::settings::AppState,
     pub settings_state: ListState,
     pub theme: Theme,
-    pub items: Vec<String>,
     pub list_state: ListState,
     pub sidebar_items: Vec<String>,
     pub sidebar_state: ListState,
@@ -121,8 +132,6 @@ pub struct App {
     pub pending_download_title: Option<String>,
     pub anim_tick: u64,
     pub download_is_audio: bool,
-    pub show_delete_confirm: bool,
-    pub pending_delete_index: Option<usize>,
     pub downloads: Vec<DownloadRecord>,
     pub downloads_state: ListState,
     pub sidebar_area: Rect,
@@ -166,6 +175,10 @@ pub struct App {
     pub playback_is_audio: bool,
     pub playback_notif_rx: tokio::sync::broadcast::Receiver<crate::player::mpv::PlaybackNotification>,
     pub db: std::sync::Arc<crate::db::connection::Database>,
+    pub history_repo: std::sync::Arc<dyn HistoryRepository>,
+    pub saved_repo: std::sync::Arc<dyn SavedRepository>,
+    pub playlist_repo: std::sync::Arc<dyn PlaylistRepository>,
+    pub invidious_service: std::sync::Arc<crate::service::invidious::InvidiousService>,
     pub player: std::sync::Arc<dyn crate::player::Player>,
     pub history_results: Vec<crate::db::connection::HistoryEntry>,
     pub history_state: ListState,
@@ -182,7 +195,7 @@ pub struct App {
     pub playback_ended_tx: tokio::sync::mpsc::Sender<()>,
     pub notification_tx: tokio::sync::broadcast::Sender<crate::player::mpv::PlaybackNotification>,
     pub autoplay_enabled: bool,
-    pub last_played_category: Option<String>,
+    pub last_played_category: Option<PlaylistCategory>,
     pub last_played_index: Option<usize>,
 }
 
@@ -212,18 +225,13 @@ impl App {
             startup_warnings.push("Warning: mpv not found. Playback will not work.".to_string());
         }
 
-        let api_ok = true;
-        if !api_ok {
-            startup_warnings.push(
-                "Warning: API instance not reachable. Some features may not work.".to_string(),
-            );
-        }
-
         if !startup_warnings.is_empty() {
             for warning in &startup_warnings {
                 eprintln!("{}", warning);
             }
         }
+
+        let db = std::sync::Arc::new(crate::db::connection::Database::new()?);
 
         let (search_tx, search_rx) = tokio::sync::mpsc::channel(10);
         let (saved_tx, saved_rx) = tokio::sync::mpsc::channel(10);
@@ -240,16 +248,6 @@ impl App {
             app_state,
             settings_state,
             theme,
-            items: vec![
-                "Video 1: Rust for Beginners".to_string(),
-                "Video 2: Advanced Ratatui Patterns".to_string(),
-                "Video 3: Async Programming in Rust".to_string(),
-                "Video 4: Building a TUI with Mouse Support".to_string(),
-                "Video 5: YouTube API Integration".to_string(),
-                "Video 6: SQLite Persistence".to_string(),
-                "Video 7: Theme Systems in TUIs".to_string(),
-                "Video 8: Error Handling Best Practices".to_string(),
-            ],
             list_state,
             sidebar_items: vec![
                 "Search".to_string(),
@@ -270,8 +268,6 @@ impl App {
             pending_download_title: None,
             anim_tick: 0,
             download_is_audio: false,
-            show_delete_confirm: false,
-            pending_delete_index: None,
             downloads: load_downloads(),
             downloads_state: ListState::default(),
             sidebar_area: Rect::default(),
@@ -301,7 +297,18 @@ impl App {
             playlist_add_rx,
             settings_tx,
             settings_rx,
-            db: std::sync::Arc::new(crate::db::connection::Database::new()?),
+            db: db.clone(),
+            history_repo: db.clone() as std::sync::Arc<dyn HistoryRepository>,
+            saved_repo: db.clone() as std::sync::Arc<dyn SavedRepository>,
+            playlist_repo: db.clone() as std::sync::Arc<dyn PlaylistRepository>,
+            invidious_service: std::sync::Arc::new(
+                crate::service::invidious::InvidiousService::new(
+                    crate::api::health::instances()
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                ),
+            ),
             player: crate::player::create_player(
                 &settings.player,
                 playback_ended_tx.clone(),
@@ -587,118 +594,40 @@ impl App {
         }
     }
 
-    fn filter_by_query<T: Filterable + Clone>(&self, items: &[T]) -> Vec<T> {
+    pub fn filter_by_query<T>(&self, items: &[T]) -> Vec<T>
+    where
+        T: Filterable + Clone,
+    {
         if self.search_query.is_empty() {
             return items.to_vec();
         }
         items.iter().filter(|i| i.matches_query(&self.search_query)).cloned().collect()
     }
 
-    #[allow(dead_code)]
-    fn play_next_video(&mut self) {
-        if self.is_playing {
-            return;
-        }
-        
-        let Some(category) = self.last_played_category.clone() else { return };
-        let Some(idx) = self.last_played_index else { return };
-
-        match category.as_str() {
-            "history" => {
-                if idx + 1 < self.history_results.len() {
-                    let next_idx = idx + 1;
-                    self.history_state.select(Some(next_idx));
-                    self.last_played_index = Some(next_idx);
-                    if let Some(entry) = self.history_results.get(next_idx).cloned() {
-                        self.play_history_video(&entry);
-                    }
-                }
-            }
-            "saved" => {
-                if idx + 1 < self.saved_results.len() {
-                    let next_idx = idx + 1;
-                    self.saved_state.select(Some(next_idx));
-                    self.last_played_index = Some(next_idx);
-                    if let Some(video) = self.saved_results.get(next_idx).cloned() {
-                        self.play_saved_video(&video);
-                    }
-                }
-            }
-            "search" => {
-                if idx + 1 < self.search_results.len() {
-                    let next_idx = idx + 1;
-                    self.list_state.select(Some(next_idx));
-                    self.last_played_index = Some(next_idx);
-                    if let Some(video) = self.search_results.get(next_idx).cloned() {
-                        self.play_search_video(&video);
-                    }
-                }
-            }
-            "main" => {
-                if idx + 1 < self.items.len() {
-                    let next_idx = idx + 1;
-                    self.list_state.select(Some(next_idx));
-                    self.last_played_index = Some(next_idx);
-                    if let Some(title) = self.items.get(next_idx).cloned() {
-                        self.play_main_video(&title);
-                    }
-                }
-            }
-            "playlist"
-                if self.mode == AppMode::Playlist
-                    && !self.playlist_videos.is_empty()
-                    && idx + 1 < self.playlist_videos.len() =>
-            {
-                let next_idx = idx + 1;
-                self.playlist_videos_state.select(Some(next_idx));
-                self.last_played_index = Some(next_idx);
-                if let Some(video) = self.playlist_videos.get(next_idx).cloned() {
-                    self.play_playlist_video(&video);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Manually skip to the next/previous item in the last-played list
-    /// (delta = +1 next, -1 previous). Unlike play_next_video this ignores the
-    /// is_playing guard so it works while something is already playing.
     fn skip_relative(&mut self, delta: i64) {
-        let Some(category) = self.last_played_category.clone() else { return };
+        let Some(category) = self.last_played_category else { return };
         let Some(idx) = self.last_played_index else { return };
         let target = idx as i64 + delta;
         if target < 0 { return; }
         let t = target as usize;
-        match category.as_str() {
-            "history" => {
-                if t < self.history_results.len() {
-                    self.history_state.select(Some(t));
-                    self.last_played_index = Some(t);
-                    if let Some(e) = self.history_results.get(t).cloned() { self.play_history_video(&e); }
-                }
+
+        match category {
+            PlaylistCategory::History if t < self.history_results.len() => {
+                self.history_state.select(Some(t));
+                self.last_played_index = Some(t);
+                if let Some(e) = self.history_results.get(t).cloned() { self.play_history_video(&e); }
             }
-            "saved" => {
-                if t < self.saved_results.len() {
-                    self.saved_state.select(Some(t));
-                    self.last_played_index = Some(t);
-                    if let Some(v) = self.saved_results.get(t).cloned() { self.play_saved_video(&v); }
-                }
+            PlaylistCategory::Saved if t < self.saved_results.len() => {
+                self.saved_state.select(Some(t));
+                self.last_played_index = Some(t);
+                if let Some(v) = self.saved_results.get(t).cloned() { self.play_saved_video(&v); }
             }
-            "search" => {
-                if t < self.search_results.len() {
-                    self.list_state.select(Some(t));
-                    self.last_played_index = Some(t);
-                    if let Some(v) = self.search_results.get(t).cloned() { self.play_search_video(&v); }
-                }
+            PlaylistCategory::Search if t < self.search_results.len() => {
+                self.list_state.select(Some(t));
+                self.last_played_index = Some(t);
+                if let Some(v) = self.search_results.get(t).cloned() { self.play_search_video(&v); }
             }
-            "main" => {
-                if t < self.items.len() {
-                    self.list_state.select(Some(t));
-                    self.last_played_index = Some(t);
-                    if let Some(title) = self.items.get(t).cloned() { self.play_main_video(&title); }
-                }
-            }
-            "playlist" if t < self.playlist_videos.len() => {
+            PlaylistCategory::Playlist if t < self.playlist_videos.len() => {
                 self.playlist_videos_state.select(Some(t));
                 self.last_played_index = Some(t);
                 if let Some(v) = self.playlist_videos.get(t).cloned() { self.play_playlist_video(&v); }
@@ -726,11 +655,6 @@ impl App {
     fn media_seek(&mut self, secs: i64) {
         let player = self.player.clone();
         tokio::spawn(async move { player.seek(secs).await; });
-    }
-
-    fn media_volume_delta(&mut self, delta: i64) {
-        let player = self.player.clone();
-        tokio::spawn(async move { player.set_volume(delta).await; });
     }
 
     fn render(&mut self, f: &mut ratatui::Frame) {
@@ -778,15 +702,15 @@ impl App {
         );
 
         match self.mode {
-            AppMode::Main => self.render_main_content(f),
-            AppMode::Settings => crate::ui::settings::render(f, self.content_area, self),
-            AppMode::Search => self.render_search(f, self.content_area),
-            AppMode::History => self.render_history(f, self.content_area),
-            AppMode::Saved => self.render_saved(f, self.content_area),
-            AppMode::Playlist => self.render_playlist(f, self.content_area),
-            AppMode::Downloads => self.render_downloads(f),
+            AppMode::Main => crate::ui::screens::main::render(f, self.content_area, self),
+            AppMode::Settings => crate::ui::screens::settings::render(f, self.content_area, self),
+            AppMode::Search => crate::ui::screens::search::render(f, self.content_area, self),
+            AppMode::History => crate::ui::screens::history::render(f, self.content_area, self),
+            AppMode::Saved => crate::ui::screens::saved::render(f, self.content_area, self),
+            AppMode::Playlist => crate::ui::screens::playlist::render(f, self.content_area, self),
+            AppMode::Downloads => crate::ui::screens::downloads::render(f, self.content_area, self),
         }
-        
+
         if self.show_keybinds_popup {
             self.render_keybinds_popup(f);
         }
@@ -795,13 +719,7 @@ impl App {
             self.render_download_menu(f);
         }
 
-        if self.show_delete_confirm {
-            self.render_delete_confirm(f);
-        }
-
         if show_bottom_bar {
-            // Active download takes priority on the bar; otherwise show playback;
-            // otherwise the lingering download result.
             if dl_active {
                 self.render_download_bar(f, outer[1]);
             } else if pb_active {
@@ -812,65 +730,6 @@ impl App {
         }
     }
 
-    fn render_downloads(&mut self, f: &mut ratatui::Frame) {
-        use ratatui::style::Modifier;
-        let area = self.content_area;
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Min(0), Constraint::Length(1)])
-            .split(area);
-
-        components::render_header(
-            f, chunks[0],
-            "Downloads",
-            &format!("• {} files", self.downloads.len()),
-            &self.theme,
-        );
-
-        if self.downloads.is_empty() {
-            components::render_empty_state(
-                f, chunks[1], &self.theme,
-                "No downloads yet",
-                "Press 'd' on any video to download it",
-                Some("⬇"),
-            );
-        } else {
-            let list_area = chunks[1];
-            let row_h: u16 = 2;
-            let visible = (list_area.height / row_h) as usize;
-            let sel = self.downloads_state.selected().unwrap_or(0);
-            let offset = if sel >= visible { sel + 1 - visible } else { 0 };
-            let maxw = list_area.width.saturating_sub(2) as usize;
-
-            for (i, rec) in self.downloads.iter().enumerate().skip(offset).take(visible) {
-                let y = list_area.y + (i - offset) as u16 * row_h;
-                if y + row_h > list_area.y + list_area.height { break; }
-                let is_sel = sel == i;
-                let icon = if rec.kind == "audio" { "🎵" } else { "🎬" };
-                let title_line = format!("  {} {}", icon, rec.title);
-                let meta_line = format!("       {}  ·  {}  ·  {}", rec.kind, rec.when, rec.path);
-                let tstyle = if is_sel {
-                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                f.render_widget(
-                    Paragraph::new(title_line.chars().take(maxw).collect::<String>()).style(tstyle),
-                    Rect::new(list_area.x, y, list_area.width, 1),
-                );
-                f.render_widget(
-                    Paragraph::new(meta_line.chars().take(maxw).collect::<String>())
-                        .style(Style::default().add_modifier(Modifier::DIM)),
-                    Rect::new(list_area.x, y + 1, list_area.width, 1),
-                );
-            }
-        }
-
-        let foot = Paragraph::new("  ↑/↓ navigate  ·  Enter play  ·  d delete  ·  Esc back")
-            .style(Style::default().add_modifier(Modifier::DIM));
-        f.render_widget(foot, chunks[2]);
-    }
-    
     fn render_keybinds_popup(&mut self, f: &mut ratatui::Frame) {
         let popup_area = Rect {
             x: self.content_area.width / 4,
@@ -894,9 +753,7 @@ impl App {
             ("h", "History"),
             ("v", "Saved videos"),
             ("p", "Playlists"),
-            ("d", "Download video (in search/history/saved)"),
-            ("d", "Delete download (in downloads list)"),
-            ("9/0", "Volume down/up (during playback)"),
+            ("d", "Download video"),
             ("q", "Quit"),
         ];
         
@@ -915,559 +772,6 @@ impl App {
         
         f.render_widget(Clear, popup_area);
         f.render_widget(paragraph, popup_area);
-    }
-
-    fn render_main_content(&mut self, f: &mut ratatui::Frame) {
-        let content_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(0),
-                Constraint::Length(3),
-            ])
-            .split(self.content_area);
-
-        let ascii_art = r##"
-
-  ██╗   ██╗ ██████╗ ██╗   ██╗████████╗██╗   ██╗██╗
-  ╚██╗ ██╔╝██╔═══██╗██║   ██║╚══██╔══╝██║   ██║██║
-   ╚████╔╝ ██║   ██║██║   ██║   ██║   ██║   ██║██║
-    ╚██╔╝  ██║   ██║██║   ██║   ██║   ██║   ██║██║
-     ██║   ╚██████╔╝╚██████╔╝   ██║   ╚██████╔╝██║
-     ╚═╝    ╚═════╝  ╚═════╝    ╚═╝    ╚═════╝ ╚═╝
-
-  ╔══════════════════════════════════════════════════════╗
-  ║   ▶  YouTube Terminal Interface — no browser needed  ║
-  ║                                                      ║
-  ║  [s] Search   [h] History   [v] Saved                ║
-  ║  [p] Playlists              [q] Quit                 ║
-  ╚══════════════════════════════════════════════════════╝
-"##;
-
-        let art_paragraph = Paragraph::new(ascii_art)
-            .style(Style::default().fg(self.theme.accent))
-            .alignment(ratatui::layout::Alignment::Center);
-        f.render_widget(art_paragraph, content_chunks[0]);
-
-        components::render_info_bar(
-            f,
-            content_chunks[1],
-            &[("Theme", &self.theme.name)],
-            &self.theme,
-        );
-
-        if self.show_context_menu {
-            let area = Rect::new(self.context_menu_pos.0, self.context_menu_pos.1, 20, 6);
-            let menu =
-                Paragraph::new("1. Play\n2. Save\n3. Download\n4. Add to Playlist\n5. Cancel")
-                    .block(
-                        Block::default()
-                            .title("Options")
-                            .borders(Borders::LEFT)
-                            .border_style(self.theme.accent),
-                    );
-            f.render_widget(ratatui::widgets::Clear, area);
-            f.render_widget(menu, area);
-        }
-
-        if self.current_error.is_some() {
-            self.render_error_overlay(f);
-        } else if self.is_loading {
-            self.render_loading_overlay(f);
-        }
-    }
-
-    fn render_history(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        let filtered = self.filter_by_query(&self.history_results);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Length(5),
-                Constraint::Min(0),
-                Constraint::Length(3),
-            ])
-            .split(area);
-
-        components::render_header(
-            f,
-            chunks[0],
-            "History",
-            &format!("• {} items", filtered.len()),
-            &self.theme,
-        );
-
-        let display_text = if self.search_query.is_empty() {
-            "Filter history...".to_string()
-        } else {
-            format!("{}▌", self.search_query)
-        };
-        let input = Paragraph::new(display_text)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Red))
-                    .padding(Padding::uniform(1)),
-            )
-            .style(Style::default().fg(Color::Yellow).bg(Color::Blue));
-        f.render_widget(input, chunks[1]);
-
-        if filtered.is_empty() {
-            components::render_empty_state(
-                f,
-                chunks[2],
-                &self.theme,
-                "History",
-                components::ErrorCategory::EmptyHistory.message(),
-                Some("🕒"),
-            );
-        } else {
-            let item_height = 6 + components::DesignTokens::ITEM_GAP;
-            let offset = self.history_state.selected().unwrap_or(0);
-            let visible_count = (chunks[2].height / item_height) as usize;
-
-            for (i, entry) in filtered
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(visible_count)
-            {
-                let rect = Rect::new(
-                    chunks[2].x,
-                    chunks[2].y + (i - offset) as u16 * item_height,
-                    chunks[2].width,
-                    6,
-                );
-                let channel = entry.channel.as_deref().unwrap_or("Unknown");
-                let meta = format!("{} • Watched {}", channel, entry.watched_at);
-                let is_selected = self.history_state.selected() == Some(i);
-                let is_focused = self.history_focus == ListFocus::List;
-
-                components::render_item_card(
-                    f,
-                    rect,
-                    &entry.title,
-                    &meta,
-                    &self.theme,
-                    is_selected,
-                    is_focused,
-                );
-            }
-        }
-
-        components::render_info_bar(f, chunks[3], &[("Theme", &self.theme.name), ("Filter", &self.search_query)], &self.theme);
-    }
-
-    fn render_saved(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        let filtered = self.filter_by_query(&self.saved_results);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Length(5),
-                Constraint::Min(0),
-                Constraint::Length(3),
-            ])
-            .split(area);
-
-        components::render_header(
-            f,
-            chunks[0],
-            "Saved",
-            &format!("• {} items", filtered.len()),
-            &self.theme,
-        );
-
-        let display_text = if self.search_query.is_empty() {
-            "Filter saved...".to_string()
-        } else {
-            format!("{}▌", self.search_query)
-        };
-        let input = Paragraph::new(display_text)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Red))
-                    .padding(Padding::uniform(1)),
-            )
-            .style(Style::default().fg(Color::Yellow).bg(Color::Blue));
-        f.render_widget(input, chunks[1]);
-
-        if filtered.is_empty() {
-            components::render_empty_state(
-                f,
-                chunks[2],
-                &self.theme,
-                "Saved",
-                components::ErrorCategory::EmptySaved.message(),
-                Some("🔖"),
-            );
-} else {
-            let item_height = 6 + components::DesignTokens::ITEM_GAP;
-            let offset = self.saved_state.selected().unwrap_or(0);
-            let visible_count = (chunks[2].height / item_height) as usize;
-
-            for (i, entry) in filtered
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(visible_count)
-            {
-                let rect = Rect::new(
-                    chunks[2].x,
-                    chunks[2].y + (i - offset) as u16 * item_height,
-                    chunks[2].width,
-                    6,
-                );
-                let channel = entry.channel.as_deref().unwrap_or("Unknown");
-                let meta = format!("{} • Saved {}", channel, entry.saved_at);
-                let is_selected = self.saved_state.selected() == Some(i);
-                let is_focused = self.saved_focus == ListFocus::List;
-
-                components::render_item_card(
-                    f,
-                    rect,
-                    &entry.title,
-                    &meta,
-                    &self.theme,
-                    is_selected,
-                    is_focused,
-                );
-            }
-        }
-
-        components::render_info_bar(f, chunks[3], &[("Theme", &self.theme.name), ("Filter", &self.search_query)], &self.theme);
-    }
-
-    fn render_playlist(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        if let Some(prompt_mode) = self.playlist_prompt_mode {
-            let title = match prompt_mode {
-                PlaylistPromptMode::New => "Create New Playlist",
-                PlaylistPromptMode::Import => "Import YouTube Playlist",
-            };
-            let subtitle = match prompt_mode {
-                PlaylistPromptMode::New => "Enter name and press Enter to create, Esc to cancel",
-                PlaylistPromptMode::Import => "Enter URL and press Enter to import, Esc to cancel",
-            };
-
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(3),
-                    Constraint::Min(0),
-                    Constraint::Length(3),
-                ])
-                .split(area);
-
-            components::render_header(f, chunks[0], title, subtitle, &self.theme);
-
-            let input = Paragraph::new(self.playlist_prompt.as_str())
-                .block(
-                    Block::default()
-                        .borders(Borders::NONE)
-                        .padding(Padding::uniform(components::DesignTokens::PADDING_MD)),
-                )
-                .style(Style::default().fg(self.theme.foreground));
-            f.render_widget(input, chunks[1]);
-
-            components::render_info_bar(
-                f,
-                chunks[2],
-                &[("Enter", "Confirm"), ("Esc", "Cancel")],
-                &self.theme,
-            );
-            return;
-        }
-
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Length(1),
-                Constraint::Min(0),
-                Constraint::Length(3),
-            ])
-            .split(area);
-
-        if !self.playlist_videos.is_empty() {
-            let playlist_name = self
-                .playlist_results
-                .get(self.playlist_state.selected().unwrap_or(0))
-                .map(|p| p.name.as_str())
-                .unwrap_or("Unknown Playlist");
-
-            components::render_header(
-                f,
-                chunks[0],
-                &format!("Playlist: {}", playlist_name),
-                "Videos in this playlist",
-                &self.theme,
-            );
-
-            components::render_divider(f, chunks[1], &self.theme, Direction::Horizontal);
-
-            let item_height = 6 + components::DesignTokens::ITEM_GAP;
-            let offset = self.playlist_videos_state.selected().unwrap_or(0);
-            let visible_count = (chunks[2].height / item_height) as usize;
-
-            for (i, video) in self
-                .playlist_videos
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(visible_count)
-            {
-                let rect = Rect::new(
-                    chunks[2].x,
-                    chunks[2].y + (i - offset) as u16 * item_height,
-                    chunks[2].width,
-                    6,
-                );
-                let channel = video.channel.as_deref().unwrap_or("Unknown");
-                let meta = format!("{} • Position {}", channel, video.position);
-                let is_selected = self.playlist_videos_state.selected() == Some(i);
-                let is_focused = self.playlist_focus == ListFocus::List;
-
-                components::render_item_card(
-                    f,
-                    rect,
-                    &video.title,
-                    &meta,
-                    &self.theme,
-                    is_selected,
-                    is_focused,
-                );
-            }
-
-            components::render_info_bar(
-                f,
-                chunks[3],
-                &[
-                    ("Enter", "Play"),
-                    ("d", "Download"),
-                    ("x", "Remove"),
-                    ("Esc", "Back"),
-                    ("Ctrl+Shift+X", if self.autoplay_enabled { "Auto ON" } else { "Auto OFF" }),
-                ],
-                &self.theme,
-            );
-        } else {
-            components::render_header(
-                f,
-                chunks[0],
-                "Playlists",
-                &format!("• {} playlists", self.playlist_results.len()),
-                &self.theme,
-            );
-
-            components::render_divider(f, chunks[1], &self.theme, Direction::Horizontal);
-
-            let item_height = 6 + components::DesignTokens::ITEM_GAP;
-            let offset = self.playlist_state.selected().unwrap_or(0);
-            let visible_count = (chunks[2].height / item_height) as usize;
-
-            for (i, playlist) in self
-                .playlist_results
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(visible_count)
-            {
-                let rect = Rect::new(
-                    chunks[2].x,
-                    chunks[2].y + (i - offset) as u16 * item_height,
-                    chunks[2].width,
-                    6,
-                );
-                let meta = if playlist.is_imported { "Imported" } else { "" };
-                let is_selected = self.playlist_state.selected() == Some(i);
-                let is_focused = self.playlist_focus == ListFocus::List;
-
-                components::render_item_card(
-                    f,
-                    rect,
-                    &playlist.name,
-                    meta,
-                    &self.theme,
-                    is_selected,
-                    is_focused,
-                );
-            }
-
-            components::render_info_bar(
-                f,
-                chunks[3],
-                &[
-                    ("Enter", "View"),
-                    ("n", "New"),
-                    ("i", "Import"),
-                    ("r", "Refresh"),
-                    ("Shift+D", "Delete"),
-                    ("Esc", "Back"),
-                ],
-                &self.theme,
-            );
-        }
-    }
-
-    fn render_search(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        use ratatui::style::Modifier;
-
-        // Layout: search bar | status strip | results | keybind strip
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),  // search bar
-                Constraint::Length(1),  // status strip
-                Constraint::Min(0),     // results
-                Constraint::Length(1),  // keybind strip
-            ])
-            .split(area);
-
-        // ── Search bar ──────────────────────────────────────────────────────
-        let is_input_focused = self.search_focus == SearchFocus::Input;
-        let bar_border = if is_input_focused {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let prompt = if self.search_query.is_empty() {
-            "  🔍  Search YouTube...".to_string()
-        } else {
-            format!("  🔍  {}▌", self.search_query)
-        };
-        let search_bar = Paragraph::new(prompt)
-            .style(if is_input_focused {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(bar_border),
-            );
-        f.render_widget(search_bar, chunks[0]);
-
-        // ── Status strip (one line) ──────────────────────────────────────────
-        let status_line = if self.is_searching {
-            "  ⟳  Searching…".to_string()
-        } else if !self.search_results.is_empty() {
-            let n = self.search_results.len();
-            let sel = self.list_state.selected().map(|i| i + 1).unwrap_or(0);
-            format!("  {} of {} results  ·  Tab: switch focus  ·  Enter: play  ·  s: save  ·  d: download", sel, n)
-        } else if self.search_error.is_some() {
-            "  ✗  Search failed".to_string()
-        } else {
-            "  Press Enter to search".to_string()
-        };
-        let status = Paragraph::new(status_line)
-            .style(Style::default().add_modifier(Modifier::DIM));
-        f.render_widget(status, chunks[1]);
-
-        // ── Results area ────────────────────────────────────────────────────
-        if self.is_searching {
-            components::render_loading(f, chunks[2], "Querying Invidious…");
-        } else if let Some(ref error) = self.search_error.clone() {
-            components::render_error(f, chunks[2], error, Some("Try a different Invidious instance in Settings"));
-        } else if self.search_results.is_empty() {
-            components::render_empty_state(
-                f, chunks[2], &self.theme,
-                "No results",
-                "Type a query above and press Enter",
-                Some("🔍"),
-            );
-        } else {
-            let row_h: u16 = 3; // title + meta + blank
-            let list_area = chunks[2];
-            let visible = (list_area.height / row_h) as usize;
-            let selected = self.list_state.selected().unwrap_or(0);
-            // Keep selected in view
-            let offset = if selected >= visible { selected + 1 - visible } else { 0 };
-            let is_list_focused = self.search_focus == SearchFocus::List;
-
-            for (i, video) in self.search_results.iter().enumerate().skip(offset).take(visible) {
-                let y = list_area.y + (i - offset) as u16 * row_h;
-                if y + row_h > list_area.y + list_area.height { break; }
-
-                let is_sel = selected == i;
-
-                // Format metadata
-                let channel  = video.author.as_deref().unwrap_or("Unknown");
-                let duration = video.length_seconds
-                    .map(|s| {
-                        let h = s / 3600;
-                        let m = (s % 3600) / 60;
-                        let sec = s % 60;
-                        if h > 0 { format!("{}:{:02}:{:02}", h, m, sec) }
-                        else      { format!("{}:{:02}", m, sec) }
-                    })
-                    .unwrap_or_else(|| "?:??".to_string());
-                let views = video.view_count
-                    .map(|v| {
-                        if v >= 1_000_000 { format!("{:.1}M views", v as f64 / 1_000_000.0) }
-                        else if v >= 1_000 { format!("{:.0}K views", v as f64 / 1_000.0) }
-                        else              { format!("{} views", v) }
-                    })
-                    .unwrap_or_default();
-                let date = video.published_text.as_deref().unwrap_or("");
-
-                // Title row
-                let idx_label = format!("{:>2}. ", i + 1);
-                let title_prefix = if is_sel && is_list_focused { "▶ " } else { "  " };
-                let title_text = format!("{}{}{}", idx_label, title_prefix, video.title);
-                // Truncate to width
-                let max_w = list_area.width.saturating_sub(2) as usize;
-                let title_display: String = title_text.chars().take(max_w).collect();
-
-                let title_style = if is_sel && is_list_focused {
-                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                } else if is_sel {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-
-                // Meta row — dimmed, indented
-                let meta_parts: Vec<&str> = [channel, &duration, &views, date]
-                    .iter().filter(|s| !s.is_empty()).copied().collect();
-                let meta_text = format!("      {}", meta_parts.join("  ·  "));
-                let meta_display: String = meta_text.chars().take(max_w).collect();
-
-                let title_row = Rect::new(list_area.x, y,     list_area.width, 1);
-                let meta_row  = Rect::new(list_area.x, y + 1, list_area.width, 1);
-
-                f.render_widget(
-                    Paragraph::new(title_display).style(title_style),
-                    title_row,
-                );
-                f.render_widget(
-                    Paragraph::new(meta_display)
-                        .style(Style::default().add_modifier(Modifier::DIM)),
-                    meta_row,
-                );
-            }
-
-            // Scrollbar indicator (right edge)
-            if self.search_results.len() > visible {
-                let total = self.search_results.len();
-                let bar_h = (list_area.height as usize * visible / total).max(1) as u16;
-                let bar_y = list_area.y + (list_area.height as usize * offset / total) as u16;
-                for dy in 0..list_area.height {
-                    let in_thumb = dy >= (bar_y - list_area.y) && dy < (bar_y - list_area.y + bar_h);
-                    let ch = if in_thumb { "█" } else { "░" };
-                    let r = Rect::new(list_area.x + list_area.width - 1, list_area.y + dy, 1, 1);
-                    f.render_widget(Paragraph::new(ch), r);
-                }
-            }
-        }
-
-        // ── Keybind strip ────────────────────────────────────────────────────
-        let keys = Paragraph::new(
-            "  Enter play  ·  Tab focus  ·  s save  ·  d download  ·  a playlist  ·  Esc back"
-        )
-        .style(Style::default().add_modifier(Modifier::DIM))
-        .block(Block::default().borders(Borders::TOP));
-        f.render_widget(keys, chunks[3]);
     }
 
     fn handle_events(&mut self) -> Result<(), AppError> {
@@ -1507,8 +811,6 @@ impl App {
                                 | KeyCode::Right
                                 | KeyCode::Char('>')
                                 | KeyCode::Char('<')
-                                | KeyCode::Char('9')
-                                | KeyCode::Char('0')
                         ) =>
                 {
                     match key.code {
@@ -1517,558 +819,38 @@ impl App {
                         KeyCode::Right => self.media_seek(10),
                         KeyCode::Char('>') => self.skip_relative(1),
                         KeyCode::Char('<') => self.skip_relative(-1),
-                        KeyCode::Char('9') => self.media_volume_delta(-10),
-                        KeyCode::Char('0') => self.media_volume_delta(10),
                         _ => {}
                     }
                 }
                 Event::Key(key) => match self.mode {
                     AppMode::Main => {
-                        if key.code == KeyCode::Char('q') {
-                            let player = self.player.clone();
-                            self.should_quit = true;
-                            tokio::spawn(async move {
-                                let _ = player.stop().await;
-                            });
-                        } else if key.code == KeyCode::Char('s') {
-                            self.mode = AppMode::Search;
-                            self.search_query.clear();
-                            self.search_results.clear();
-                            self.search_error = None;
-                        } else if key.code == KeyCode::Char('h') {
-                            self.mode = AppMode::History;
-                            self.history_results = self.db.get_history(100).unwrap_or_default();
-                            self.history_state = ListState::default();
-                            if !self.history_results.is_empty() {
-                                self.history_state.select(Some(0));
-                                self.history_focus = ListFocus::List;
-                            }
-                        } else if key.code == KeyCode::Char('v') {
-                            self.mode = AppMode::Saved;
-                            self.saved_results = self.db.get_saved_videos().unwrap_or_default();
-                            self.saved_state = ListState::default();
-                            if !self.saved_results.is_empty() {
-                                self.saved_state.select(Some(0));
-                                self.saved_focus = ListFocus::List;
-                            }
-                        } else if key.code == KeyCode::Char('p') {
-                            self.mode = AppMode::Playlist;
-                            self.playlist_results = self.db.get_playlists().unwrap_or_default();
-                            self.playlist_state = ListState::default();
-                            if !self.playlist_results.is_empty() {
-                                self.playlist_state.select(Some(0));
-                                self.playlist_focus = ListFocus::List;
-                            }
-                            self.playlist_videos.clear();
-                            self.playlist_videos_state = ListState::default();
-                            self.playlist_prompt.clear();
-                            self.playlist_prompt_mode = None;
-                        } else if key.code == KeyCode::Esc {
-                            self.show_context_menu = false;
-                            self.show_keybinds_popup = false;
-                        } else if key.code == KeyCode::Char('/') {
-                            self.show_keybinds_popup = !self.show_keybinds_popup;
-                        } else if key.code == KeyCode::Enter {
-                            if self.active_block == ActiveBlock::Sidebar {
-                                if let Some(idx) = self.sidebar_state.selected() {
-                                    match self.sidebar_items[idx].as_str() {
-                                        "Search" => {
-                                            self.mode = AppMode::Search;
-                                            self.search_query.clear();
-                                            self.search_results.clear();
-                                            self.search_error = None;
-                                        }
-                                        "History" => {
-                                            self.mode = AppMode::History;
-                                            self.history_results = self.db.get_history(100).unwrap_or_default();
-                                            self.history_state = ListState::default();
-                                            if !self.history_results.is_empty() {
-                                                self.history_state.select(Some(0));
-                                                self.history_focus = ListFocus::List;
-                                            }
-                                        }
-                                        "Saved" => {
-                                            self.mode = AppMode::Saved;
-                                            self.saved_results = self.db.get_saved_videos().unwrap_or_default();
-                                            self.saved_state = ListState::default();
-                                            if !self.saved_results.is_empty() {
-                                                self.saved_state.select(Some(0));
-                                                self.saved_focus = ListFocus::List;
-                                            }
-                                        }
-                                        "Playlists" => {
-                                            self.mode = AppMode::Playlist;
-                                            self.playlist_results = self.db.get_playlists().unwrap_or_default();
-                                            self.playlist_state = ListState::default();
-                                            if !self.playlist_results.is_empty() {
-                                                self.playlist_state.select(Some(0));
-                                                self.playlist_focus = ListFocus::List;
-                                            }
-                                            self.playlist_videos.clear();
-                                            self.playlist_videos_state = ListState::default();
-                                            self.playlist_prompt.clear();
-                                            self.playlist_prompt_mode = None;
-                                        }
-                                        "Downloads" => {
-                                            self.mode = AppMode::Downloads;
-                                            self.downloads = load_downloads();
-                                            if !self.downloads.is_empty() && self.downloads_state.selected().is_none() {
-                                                self.downloads_state.select(Some(0));
-                                            }
-                                        }
-                                        "Settings" => self.mode = AppMode::Settings,
-                                        _ => {}
-                                    }
-                                }
-                            } else if self.active_block == ActiveBlock::Content {
-                                if let Some(idx) = self.list_state.selected() {
-                                    if let Some(video_title) = self.items.get(idx).cloned() {
-                                        self.play_main_video(&video_title);
-                                    }
-                                }
-                            }
-                        } else if key.code == KeyCode::Up {
-                            self.scroll_up();
-                        } else if key.code == KeyCode::Down {
-                            self.scroll_down();
-                        } else if key.code == KeyCode::Tab {
-                            if self.mode == AppMode::Search || self.mode == AppMode::History || self.mode == AppMode::Saved || self.mode == AppMode::Playlist {
-                                self.search_focus = match self.search_focus {
-                                    SearchFocus::Input => SearchFocus::List,
-                                    SearchFocus::List => SearchFocus::Input,
-                                };
-                            } else if self.active_block == ActiveBlock::Sidebar {
-                                self.active_block = ActiveBlock::Content;
-                            } else {
-                                self.active_block = ActiveBlock::Sidebar;
-                            }
-                        }
+                        crate::ui::screens::main::handle_event(self, key.code);
                     }
                     AppMode::Settings => {
-                        crate::ui::settings::handle_events(self, key.code);
+                        crate::ui::screens::settings::handle_events(self, key.code);
                     }
                     AppMode::Downloads => {
-                        if self.show_delete_confirm {
-                            match key.code {
-                                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                                    if let Some(idx) = self.pending_delete_index {
-                                        if let Some(rec) = self.downloads.get(idx) {
-                                            let _ = std::fs::remove_file(&rec.path);
-                                        }
-                                        self.downloads.remove(idx);
-                                        let _ = save_downloads(&self.downloads);
-                                        if self.downloads.is_empty() {
-                                            self.downloads_state.select(None);
-                                        } else {
-                                            let new_idx = idx.min(self.downloads.len() - 1);
-                                            self.downloads_state.select(Some(new_idx));
-                                        }
-                                    }
-                                    self.show_delete_confirm = false;
-                                    self.pending_delete_index = None;
-                                }
-                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                                    self.show_delete_confirm = false;
-                                    self.pending_delete_index = None;
-                                }
-                                _ => {}
-                            }
-                        } else if key.code == KeyCode::Esc {
-                            self.show_keybinds_popup = false;
-                            self.mode = AppMode::Main;
-                        } else if key.code == KeyCode::Char('/') {
-                            self.show_keybinds_popup = !self.show_keybinds_popup;
-                        } else if key.code == KeyCode::Char('d') {
-                            if let Some(idx) = self.downloads_state.selected() {
-                                if self.downloads.get(idx).is_some() {
-                                    self.pending_delete_index = Some(idx);
-                                    self.show_delete_confirm = true;
-                                }
-                            }
-                        } else if key.code == KeyCode::Up {
-                            if !self.downloads.is_empty() {
-                                let i = match self.downloads_state.selected() {
-                                    Some(0) | None => self.downloads.len() - 1,
-                                    Some(i) => i - 1,
-                                };
-                                self.downloads_state.select(Some(i));
-                            }
-                        } else if key.code == KeyCode::Down {
-                            if !self.downloads.is_empty() {
-                                let i = match self.downloads_state.selected() {
-                                    Some(i) => (i + 1) % self.downloads.len(),
-                                    None => 0,
-                                };
-                                self.downloads_state.select(Some(i));
-                            }
-                        } else if key.code == KeyCode::Enter {
-                            if let Some(idx) = self.downloads_state.selected() {
-                                if let Some(rec) = self.downloads.get(idx).cloned() {
-                                    self.play_downloaded(&rec);
-                                }
-                            }
-                        }
+                        crate::ui::screens::downloads::handle_event(self, key.code);
                     }
-                    AppMode::Search => match key.code {
-                        KeyCode::Char('d') if self.search_focus == SearchFocus::List => {
-                            self.handle_download_shortcut();
-                        }
-                        KeyCode::Char('s') if self.search_focus == SearchFocus::List => {
-                            self.trigger_save();
-                        }
-                        KeyCode::Char('a') if self.search_focus == SearchFocus::List => {
-                            self.trigger_add_to_playlist();
-                        }
-                        KeyCode::Char(c) => {
-                            if self.search_focus == SearchFocus::Input {
-                                self.search_query.push(c);
-                                self.search_results.clear();
-                                self.list_state = ListState::default();
-                                self.list_state.select(Some(0));
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            if self.search_focus == SearchFocus::Input {
-                                self.search_query.pop();
-                                self.search_results.clear();
-                                self.list_state = ListState::default();
-                                self.list_state.select(Some(0));
-                            }
-                        }
-                        KeyCode::Up => {
-                            if self.search_focus == SearchFocus::List {
-                                let i = match self.list_state.selected() {
-                                    Some(i) => {
-                                        if i == 0 {
-                                            self.search_results.len().saturating_sub(1)
-                                        } else {
-                                            i - 1
-                                        }
-                                    }
-                                    None => 0,
-                                };
-                                self.list_state.select(Some(i));
-                            }
-                        }
-                        KeyCode::Down => {
-                            if self.search_focus == SearchFocus::List {
-                                let i = match self.list_state.selected() {
-                                    Some(i) => (i + 1) % self.search_results.len().max(1),
-                                    None => 0,
-                                };
-                                self.list_state.select(Some(i));
-                            }
-                        }
-                        KeyCode::Esc => {
-                            self.mode = AppMode::Main;
-                        }
-KeyCode::Enter => {
-                            if self.search_focus == SearchFocus::Input {
-                                if !self.search_query.is_empty() {
-                                    self.trigger_search();
-                                }
-                            } else if !self.search_results.is_empty() {
-                                if let Some(idx) = self.list_state.selected() {
-                                    if let Some(video) = self.search_results.get(idx).cloned() {
-                                        self.play_search_video(&video);
-                                    }
-                                }
-                            }
-
-                        }
-                        KeyCode::Tab => {
-                            self.search_focus = match self.search_focus {
-                                SearchFocus::Input => SearchFocus::List,
-                                SearchFocus::List => SearchFocus::Input,
-                            };
-                        }
-                        _ => {}
-                    },
-                    AppMode::History => match key.code {
-                        KeyCode::Char('c') => {
-                            if let Err(e) = self.db.clear_history() {
-                                self.set_error(format!("Failed to clear history: {}", e));
-                            } else {
-                                self.history_results.clear();
-                                self.history_state = ListState::default();
-                            }
-                        }
-                        KeyCode::Tab => {
-                            self.history_focus = match self.history_focus {
-                                ListFocus::Input => ListFocus::List,
-                                ListFocus::List => ListFocus::Input,
-                            };
-                        }
-                        KeyCode::Char(c) => {
-                            if self.history_focus == ListFocus::Input {
-                                self.search_query.push(c);
-                            } else if c == 'd' {
-                                self.handle_download_shortcut();
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            if self.history_focus == ListFocus::Input {
-                                self.search_query.pop();
-                            }
-                        }
-                        KeyCode::Up => self.scroll_history_up(),
-                        KeyCode::Down => self.scroll_history_down(),
-                        KeyCode::Enter => {
-                            if let Some(idx) = self.history_state.selected() {
-                                let entry = self.history_results.get(idx).cloned();
-                                if let Some(e) = entry {
-                                    self.play_history_video(&e);
-                                }
-                            }
-                        }
-                        KeyCode::Esc => {
-                            self.mode = AppMode::Main;
-                            self.search_query.clear();
-                        }
-                        _ => {}
-                    },
-                    AppMode::Saved => match key.code {
-                        KeyCode::Char('s') => {
-                            if let Some(idx) = self.saved_state.selected() {
-                                if let Some(video) = self.saved_results.get(idx) {
-                                    if let Err(e) = self.db.unsave_video(&video.video_id) {
-                                        self.set_error(format!("Failed to unsave video: {}", e));
-                                    } else {
-                                        self.saved_results =
-                                            self.db.get_saved_videos().unwrap_or_default();
-                                        self.saved_state = ListState::default();
-                                        self.saved_state.select(Some(0));
-                                    }
-                                }
-                            }
-                        }
-                        KeyCode::Tab => {
-                            self.saved_focus = match self.saved_focus {
-                                ListFocus::Input => ListFocus::List,
-                                ListFocus::List => ListFocus::Input,
-                            };
-                        }
-                        KeyCode::Char(c) => {
-                            if self.saved_focus == ListFocus::Input {
-                                self.search_query.push(c);
-                            } else if c == 'd' {
-                                self.handle_download_shortcut();
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            if self.saved_focus == ListFocus::Input {
-                                self.search_query.pop();
-                            }
-                        }
-                        KeyCode::Up => {
-                            let i = match self.saved_state.selected() {
-                                Some(i) => {
-                                    if i == 0 {
-                                        self.saved_results.len().saturating_sub(1)
-                                    } else {
-                                        i - 1
-                                    }
-                                }
-                                None => 0,
-                            };
-                            self.saved_state.select(Some(i));
-                        }
-                        KeyCode::Down => {
-                            let i = match self.saved_state.selected() {
-                                Some(i) => (i + 1) % self.saved_results.len().max(1),
-                                None => 0,
-                            };
-                            self.saved_state.select(Some(i));
-                        }
-                        KeyCode::Enter => {
-                            if let Some(idx) = self.saved_state.selected() {
-                                let video = self.saved_results.get(idx).cloned();
-                                if let Some(v) = video {
-                                    self.play_saved_video(&v);
-                                }
-                            }
-                        }
-                        KeyCode::Esc => {
-                            self.mode = AppMode::Main;
-                            self.search_query.clear();
-                        }
-                        _ => {}
-                    },
+                    AppMode::Search => {
+                        crate::ui::screens::search::handle_event(self, key.code);
+                    }
+                    AppMode::History => {
+                        crate::ui::screens::history::handle_event(self, key.code);
+                    }
+                    AppMode::Saved => {
+                        crate::ui::screens::saved::handle_event(self, key.code);
+                    }
                     AppMode::Playlist => {
-                        if let Some(prompt_mode) = self.playlist_prompt_mode {
-                            match key.code {
-                                KeyCode::Char(c) => {
-                                    self.playlist_prompt.push(c);
-                                }
-                                KeyCode::Backspace => {
-                                    self.playlist_prompt.pop();
-                                }
-                                KeyCode::Enter => {
-                                    let prompt = self.playlist_prompt.clone();
-                                    self.playlist_prompt_mode = None;
-                                    self.playlist_prompt.clear();
-                                    match prompt_mode {
-                                        PlaylistPromptMode::New => {
-                                            self.handle_create_playlist(prompt)
-                                        }
-                                        PlaylistPromptMode::Import => {
-                                            self.handle_import_playlist(prompt)
-                                        }
-                                    }
-                                }
-                                KeyCode::Esc => {
-                                    self.playlist_prompt_mode = None;
-                                    self.playlist_prompt.clear();
-                                }
-                                _ => {
-                                    let _ = key;
-                                }
+                        if key.modifiers.contains(KeyModifiers::SHIFT | KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('X')
+                        {
+                            self.autoplay_enabled = !self.autoplay_enabled;
+                            if !self.autoplay_enabled {
+                                self.is_playing = false;
                             }
                         } else {
-                            match key.code {
-                                KeyCode::Char('n') => {
-                                    self.playlist_prompt_mode = Some(PlaylistPromptMode::New);
-                                    self.playlist_prompt.clear();
-                                }
-                                KeyCode::Char('i') => {
-                                    self.playlist_prompt_mode = Some(PlaylistPromptMode::Import);
-                                    self.playlist_prompt.clear();
-                                }
-                                KeyCode::Char('r') => {
-                                    if let Some(idx) = self.playlist_state.selected() {
-                                        if let Some(playlist) =
-                                            self.playlist_results.get(idx).cloned()
-                                        {
-                                            if playlist.is_imported {
-                                                self.handle_refresh_playlist(&playlist);
-                                            }
-                                        }
-                                    }
-                                }
-                                KeyCode::Tab => {
-                                    self.playlist_focus = match self.playlist_focus {
-                                        ListFocus::Input => ListFocus::List,
-                                        ListFocus::List => ListFocus::Input,
-                                    };
-                                }
-
-                                KeyCode::Char('d') => self.handle_download_shortcut(),
-                                _ if key.modifiers.contains(KeyModifiers::SHIFT | KeyModifiers::CONTROL)
-                                    && key.code == KeyCode::Char('X') =>
-                                {
-                                    self.autoplay_enabled = !self.autoplay_enabled;
-                                    if !self.autoplay_enabled {
-                                        self.is_playing = false;
-                                    }
-                                }
-                                KeyCode::Char('x') => {
-                                    if !self.playlist_videos.is_empty() {
-                                        if let Some(idx) = self.playlist_videos_state.selected() {
-                                            if let Some(video) =
-                                                self.playlist_videos.get(idx).cloned()
-                                            {
-                                                self.handle_remove_from_playlist(&video);
-                                            }
-                                        }
-                                    }
-                                }
-                                KeyCode::Char('D') => {
-                                    if self.playlist_videos.is_empty() {
-                                        if let Some(idx) = self.playlist_state.selected() {
-                                            if let Some(playlist) =
-                                                self.playlist_results.get(idx).cloned()
-                                            {
-                                                self.handle_delete_playlist(&playlist);
-                                            }
-                                        }
-                                    }
-                                }
-
-                                KeyCode::Char(c) => {
-                                    if self.search_focus == SearchFocus::Input {
-                                        self.search_query.push(c);
-                                    }
-                                }
-                                KeyCode::Backspace => {
-                                    if self.search_focus == SearchFocus::Input {
-                                        self.search_query.pop();
-                                    }
-                                }
-                                KeyCode::Up => {
-                                    if !self.playlist_videos.is_empty() {
-                                        self.scroll_playlist_videos_up();
-                                    } else {
-                                        self.scroll_playlist_up();
-                                    }
-                                }
-                                KeyCode::Down => {
-                                    if !self.playlist_videos.is_empty() {
-                                        self.scroll_playlist_videos_down();
-                                    } else {
-                                        self.scroll_playlist_down();
-                                    }
-                                }
-                                KeyCode::Enter => {
-                                    if let Some((video_id, title, channel)) =
-                                        self.pending_playlist_add.take()
-                                    {
-                                        if let Some(idx) = self.playlist_state.selected() {
-                                            if let Some(playlist) = self.playlist_results.get(idx) {
-                                                let db = self.db.clone();
-                                                let tx = self.playlist_add_tx.clone();
-                                                let video_id = video_id.clone();
-                                                let title = title.clone();
-                                                let channel = channel.clone();
-                                                let playlist_id = playlist.id;
-                                                tokio::spawn(async move {
-                                                    match db.add_to_playlist(
-                                                        playlist_id,
-                                                        &video_id,
-                                                        &title,
-                                                        channel.as_deref(),
-                                                    ) {
-                                                        Ok(_) => {
-                                                            let _ = tx
-                                                                .send(PlaylistAddResponse::Success(
-                                                                    video_id,
-                                                                ))
-                                                                .await;
-                                                        }
-                                                        Err(e) => {
-                                                            let _ = tx
-                                                                .send(PlaylistAddResponse::Error(
-                                                                    e.to_string(),
-                                                                ))
-                                                                .await;
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                        } else {
-                                            self.set_error("No playlist selected");
-                                        }
-                                    } else if !self.playlist_videos.is_empty() {
-                                        if let Some(idx) = self.playlist_videos_state.selected() {
-                                            let video = self.playlist_videos.get(idx).cloned();
-                                            if let Some(v) = video {
-                                                self.play_playlist_video(&v);
-                                            }
-                                        }
-                                    } else if let Some(idx) = self.playlist_state.selected() {
-                                        self.load_playlist_videos(idx);
-                                    }
-                                }
-
-                                KeyCode::Esc => {
-                                    if !self.playlist_videos.is_empty() {
-                                        self.playlist_videos.clear();
-                                        self.playlist_videos_state = ListState::default();
-                                    } else {
-                                        self.mode = AppMode::Main;
-                                    }
-                                }
-                                _ => {}
-                            }
+                            crate::ui::screens::playlist::handle_event(self, key.code);
                         }
                     }
                 },
@@ -2081,178 +863,79 @@ KeyCode::Enter => {
         Ok(())
     }
 
-    fn scroll_history_up(&mut self) {
-        let i = match self.history_state.selected() {
-            Some(i) => {
-                if i == 0 {
-                    self.history_results.len().saturating_sub(1)
-                } else {
-                    i - 1
-                }
-            }
-            None => 0,
-        };
-        self.history_state.select(Some(i));
-    }
+    fn play_with_queue(
+        &mut self,
+        category: PlaylistCategory,
+        title: &str,
+        video_id: &str,
+        channel: Option<&str>,
+        selected_idx: Option<usize>,
+        next_video_id: Option<&str>,
+    ) {
+        self.begin_playback(title);
+        self.last_played_category = Some(category);
+        self.last_played_index = selected_idx;
 
-    fn scroll_history_down(&mut self) {
-        let i = match self.history_state.selected() {
-            Some(i) => (i + 1) % self.history_results.len().max(1),
-            None => 0,
-        };
-        self.history_state.select(Some(i));
-    }
-
-    fn play_history_video(&mut self, entry: &crate::db::connection::HistoryEntry) {
-        self.begin_playback(&entry.title);
-        
-        if let Some(idx) = self.history_state.selected() {
-            self.last_played_category = Some("history".to_string());
-            self.last_played_index = Some(idx);
-            if idx + 1 < self.history_results.len() {
-                let next_entry = &self.history_results[idx + 1];
-                let next_url = format!("https://www.youtube.com/watch?v={}", next_entry.video_id);
-                let player = self.player.clone();
-                tokio::spawn(async move {
-                    let _ = player.queue_video(&next_url).await;
-                });
-            }
-        }
-        
-        let player = self.player.clone();
-        let db = self.db.clone();
-        let url = format!("https://www.youtube.com/watch?v={}", entry.video_id);
-        let video_id = entry.video_id.clone();
-        let title = entry.title.clone();
-        let channel = entry.channel.clone();
-        let quality = self.settings.default_quality.clone();
-        let format = self.settings.default_format.clone();
-        let loop_playback = self.settings.loop_playback;
-        tokio::spawn(async move {
-            let _ = db.add_to_history(&video_id, &title, channel.as_deref());
-            let _ = player.play(&url, &quality, &format, loop_playback, &[]).await;
-        });
-    }
-
-    fn play_saved_video(&mut self, video: &crate::db::connection::SavedVideo) {
-        self.begin_playback(&video.title);
-        
-        if let Some(idx) = self.saved_state.selected() {
-            self.last_played_category = Some("saved".to_string());
-            self.last_played_index = Some(idx);
-            if idx + 1 < self.saved_results.len() {
-                let next_video = &self.saved_results[idx + 1];
-                let next_url = format!("https://www.youtube.com/watch?v={}", next_video.video_id);
-                let player = self.player.clone();
-                tokio::spawn(async move {
-                    let _ = player.queue_video(&next_url).await;
-                });
-            }
-        }
-        
-        let player = self.player.clone();
-        let db = self.db.clone();
-        let url = format!("https://www.youtube.com/watch?v={}", video.video_id);
-        let video_id = video.video_id.clone();
-        let title = video.title.clone();
-        let channel = video.channel.clone();
-        let quality = self.settings.default_quality.clone();
-        let format = self.settings.default_format.clone();
-        let loop_playback = self.settings.loop_playback;
-        tokio::spawn(async move {
-            let _ = db.add_to_history(&video_id, &title, channel.as_deref());
-            let _ = player.play(&url, &quality, &format, loop_playback, &[]).await;
-        });
-    }
-
-    fn play_search_video(&mut self, video: &crate::api::invidious::Video) {
-        self.begin_playback(&video.title);
-        
-        if let Some(idx) = self.list_state.selected() {
-            self.last_played_category = Some("search".to_string());
-            self.last_played_index = Some(idx);
-            if idx + 1 < self.search_results.len() {
-                let next_video = &self.search_results[idx + 1];
-                let next_url = format!("https://www.youtube.com/watch?v={}", next_video.video_id);
-                let player = self.player.clone();
-                tokio::spawn(async move {
-                    let _ = player.queue_video(&next_url).await;
-                });
-            }
-        }
-        
-        let player = self.player.clone();
-        let db = self.db.clone();
-        let url = format!("https://www.youtube.com/watch?v={}", video.video_id);
-        let video_id = video.video_id.clone();
-        let title = video.title.clone();
-        let channel = video.author.clone();
-        let quality = self.settings.default_quality.clone();
-        let format = self.settings.default_format.clone();
-        let loop_playback = self.settings.loop_playback;
-        tokio::spawn(async move {
-            let _ = db.add_to_history(&video_id, &title, channel.as_deref());
-            let _ = player.play(&url, &quality, &format, loop_playback, &[]).await;
-        });
-    }
-
-    fn play_main_video(&mut self, video_title: &str) {
-        let player = self.player.clone();
-        let db = self.db.clone();
-        let title = video_title.to_string();
-        let quality = self.settings.default_quality.clone();
-        let format = self.settings.default_format.clone();
-        let loop_playback = self.settings.loop_playback;
-        
-        if let Some(idx) = self.list_state.selected() {
-            self.last_played_category = Some("main".to_string());
-            self.last_played_index = Some(idx);
-            if idx + 1 < self.items.len() {
-                let next_title = &self.items[idx + 1];
-                let next_id = match next_title.as_str() {
-                    "Video 1: Rust for Beginners" => "S_S_S_S_S1_",
-                    "Video 2: Advanced Ratatui Patterns" => "S_S_S_S_S2_",
-                    "Video 3: Async Programming in Rust" => "S_S_S_S_S3_",
-                    "Video 4: Building a TUI with Mouse Support" => "S_S_S_S_S4_",
-                    "Video 5: YouTube API Integration" => "S_S_S_S_S5_",
-                    "Video 6: SQLite Persistence" => "S_S_S_S_S6_",
-                    "Video 7: Theme Systems in TUIs" => "S_S_S_S_S7_",
-                    "Video 8: Error Handling Best Practices" => "S_S_S_S_S8_",
-                    _ => "dQw4w9WgXcQ",
-                };
-                let next_url = format!("https://www.youtube.com/watch?v={}", next_id);
-                let player = self.player.clone();
-                tokio::spawn(async move {
-                    let _ = player.queue_video(&next_url).await;
-                });
-            }
+        if let Some(next_id) = next_video_id {
+            let next_url = video::youtube_url(next_id);
+            let player = self.player.clone();
+            tokio::spawn(async move {
+                let _ = player.queue_video(&next_url).await;
+            });
         }
 
-        self.begin_playback(&title);
-
-        let (video_id, channel) = match video_title {
-            "Video 1: Rust for Beginners" => ("S_S_S_S_S1_", "Rust Lang"),
-            "Video 2: Advanced Ratatui Patterns" => ("S_S_S_S_S2_", "Ratatui"),
-            "Video 3: Async Programming in Rust" => ("S_S_S_S_S3_", "Tokio"),
-            "Video 4: Building a TUI with Mouse Support" => ("S_S_S_S_S4_", "TUI Dev"),
-            "Video 5: YouTube API Integration" => ("S_S_S_S_S5_", "API Guide"),
-            "Video 6: SQLite Persistence" => ("S_S_S_S_S6_", "DB Tips"),
-            "Video 7: Theme Systems in TUIs" => ("S_S_S_S_S7_", "Design"),
-            "Video 8: Error Handling Best Practices" => ("S_S_S_S_S8_", "Rust Tips"),
-            _ => ("dQw4w9WgXcQ", "Rick Astley"),
-        };
-
-        let url = format!("https://www.youtube.com/watch?v={}", video_id);
-        let video_id = video_id.to_string();
-        let channel = Some(channel.to_string());
-
-        tokio::spawn(async move {
-            let _ = db.add_to_history(&video_id, &title, channel.as_deref());
-            let _ = player.play(&url, &quality, &format, loop_playback, &[]).await;
-        });
+        self.play_video(title, video_id, channel);
     }
 
-    fn handle_create_playlist(&mut self, prompt: String) {
+    pub fn play_history_video(&mut self, entry: &crate::db::connection::HistoryEntry) {
+        let idx = self.history_state.selected();
+        let next = idx
+            .filter(|&i| i + 1 < self.history_results.len())
+            .map(|i| self.history_results[i + 1].video_id.clone());
+        self.play_with_queue(
+            PlaylistCategory::History,
+            &entry.title, &entry.video_id, entry.channel.as_deref(),
+            idx, next.as_deref(),
+        );
+    }
+
+    pub fn play_saved_video(&mut self, video: &crate::db::connection::SavedVideo) {
+        let idx = self.saved_state.selected();
+        let next = idx
+            .filter(|&i| i + 1 < self.saved_results.len())
+            .map(|i| self.saved_results[i + 1].video_id.clone());
+        self.play_with_queue(
+            PlaylistCategory::Saved,
+            &video.title, &video.video_id, video.channel.as_deref(),
+            idx, next.as_deref(),
+        );
+    }
+
+    pub fn play_search_video(&mut self, video: &crate::api::invidious::Video) {
+        let idx = self.list_state.selected();
+        let next = idx
+            .filter(|&i| i + 1 < self.search_results.len())
+            .map(|i| self.search_results[i + 1].video_id.clone());
+        self.play_with_queue(
+            PlaylistCategory::Search,
+            &video.title, &video.video_id, video.author.as_deref(),
+            idx, next.as_deref(),
+        );
+    }
+
+    pub fn play_playlist_video(&mut self, video: &crate::db::connection::PlaylistVideo) {
+        let idx = self.playlist_videos_state.selected();
+        let next = idx
+            .filter(|&i| i + 1 < self.playlist_videos.len())
+            .map(|i| self.playlist_videos[i + 1].video_id.clone());
+        self.play_with_queue(
+            PlaylistCategory::Playlist,
+            &video.title, &video.video_id, video.channel.as_deref(),
+            idx, next.as_deref(),
+        );
+    }
+
+    pub fn handle_create_playlist(&mut self, prompt: String) {
         if prompt.trim().is_empty() {
             self.set_error("Playlist name cannot be empty");
             return;
@@ -2267,7 +950,7 @@ KeyCode::Enter => {
         }
     }
 
-    fn handle_import_playlist(&mut self, prompt: String) {
+    pub fn handle_import_playlist(&mut self, prompt: String) {
         if prompt.trim().is_empty() {
             self.set_error("Playlist URL/ID cannot be empty");
             return;
@@ -2295,124 +978,52 @@ KeyCode::Enter => {
         let tx = self.playlist_tx.clone();
         let settings_tx = self.settings_tx.clone();
         let db = self.db.clone();
+        let svc = self.invidious_service.clone();
 
         tokio::spawn(async move {
-            let mut current_url = api_url.clone();
-            let mut attempts = 0;
-            loop {
-                let client = crate::api::invidious::InvidiousClient::new(&current_url);
-                match client.get_playlist(&playlist_id).await {
-                    Ok(details) => {
-                        match db.create_imported_playlist(&details.title, &playlist_id) {
-                            Ok(id) => {
-                                for v in &details.videos {
-                                    let _ = db.sync_imported_playlist(
-                                        id,
-                                        &v.video_id,
-                                        &v.title,
-                                        v.author.as_deref(),
-                                    );
-                                }
-                                let _ = tx
-                                    .send(PlaylistResponse::Imported {
-                                        id,
-                                        videos: details.videos,
-                                    })
-                                    .await;
+            match svc.get_playlist(&playlist_id, &api_url).await {
+                Ok((details, url)) => {
+                    match db.create_imported_playlist(&details.title, &playlist_id) {
+                        Ok(id) => {
+                            for v in &details.videos {
+                                let _ = db.sync_imported_playlist(
+                                    id,
+                                    &v.video_id,
+                                    &v.title,
+                                    v.author.as_deref(),
+                                );
                             }
-                            Err(e) => {
-                                let _ = tx
-                                    .send(PlaylistResponse::Error(format!("DB Error: {}", e)))
-                                    .await;
-                            }
+                            let _ = tx
+                                .send(PlaylistResponse::Imported {
+                                    id,
+                                    videos: details.videos,
+                                })
+                                .await;
                         }
-                        if current_url != api_url {
-                            let _ = settings_tx.send(current_url).await;
+                        Err(e) => {
+                            let _ = tx
+                                .send(PlaylistResponse::Error(format!("DB Error: {}", e)))
+                                .await;
                         }
-                        break;
                     }
-                    Err(crate::api::invidious::InvidiousError::BadInstance 
-                        | crate::api::invidious::InvidiousError::RequestFailed(_))
-                        if attempts < crate::api::health::instances().len() =>
-                    {
-                        current_url = crate::api::health::next_instance(&current_url).to_string();
-                        attempts += 1;
+                    if url != api_url {
+                        let _ = settings_tx.send(url).await;
                     }
-                    Err(e) => {
-                        let _ = tx.send(PlaylistResponse::Error(e.to_string())).await;
-                        break;
-                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(PlaylistResponse::Error(e.to_string())).await;
                 }
             }
         });
     }
 
-    fn scroll_playlist_videos_up(&mut self) {
-        let i = match self.playlist_videos_state.selected() {
-            Some(i) => {
-                if i == 0 {
-                    self.playlist_videos.len().saturating_sub(1)
-                } else {
-                    i - 1
-                }
-            }
-            None => 0,
-        };
-        self.playlist_videos_state.select(Some(i));
-    }
-
-    fn scroll_playlist_up(&mut self) {
-        let i = match self.playlist_state.selected() {
-            Some(i) => {
-                if i == 0 {
-                    self.playlist_results.len().saturating_sub(1)
-                } else {
-                    i - 1
-                }
-            }
-            None => 0,
-        };
-        self.playlist_state.select(Some(i));
-    }
-
-    fn scroll_playlist_videos_down(&mut self) {
-        let i = match self.playlist_videos_state.selected() {
-            Some(i) => (i + 1) % self.playlist_videos.len().max(1),
-            None => 0,
-        };
-        self.playlist_videos_state.select(Some(i));
-    }
-
-    fn scroll_playlist_down(&mut self) {
-        let i = match self.playlist_state.selected() {
-            Some(i) => (i + 1) % self.playlist_results.len().max(1),
-            None => 0,
-        };
-        self.playlist_state.select(Some(i));
-    }
-
-    fn play_playlist_video(&mut self, video: &crate::db::connection::PlaylistVideo) {
-        self.begin_playback(&video.title);
-        
-        if let Some(idx) = self.playlist_videos_state.selected() {
-            self.last_played_category = Some("playlist".to_string());
-            self.last_played_index = Some(idx);
-            if idx + 1 < self.playlist_videos.len() {
-                let next_video = &self.playlist_videos[idx + 1];
-                let next_url = format!("https://www.youtube.com/watch?v={}", next_video.video_id);
-                let player = self.player.clone();
-                tokio::spawn(async move {
-                    let _ = player.queue_video(&next_url).await;
-                });
-            }
-        }
-        
+    fn play_video(&self, title: &str, video_id: &str, channel: Option<&str>) {
         let player = self.player.clone();
         let db = self.db.clone();
-        let url = format!("https://www.youtube.com/watch?v={}", video.video_id);
-        let video_id = video.video_id.clone();
-        let title = video.title.clone();
-        let channel = video.channel.clone();
+        let url = video::youtube_url(video_id);
+        let title = title.to_string();
+        let video_id = video_id.to_string();
+        let channel = channel.map(|s| s.to_string());
         let quality = self.settings.default_quality.clone();
         let format = self.settings.default_format.clone();
         let loop_playback = self.settings.loop_playback;
@@ -2422,7 +1033,7 @@ KeyCode::Enter => {
         });
     }
 
-    fn load_playlist_videos(&mut self, idx: usize) {
+    pub fn load_playlist_videos(&mut self, idx: usize) {
         if let Some(playlist) = self.playlist_results.get(idx) {
             match self.db.get_playlist_videos(playlist.id) {
                 Ok(videos) => {
@@ -2437,7 +1048,7 @@ KeyCode::Enter => {
         }
     }
 
-    fn handle_refresh_playlist(&mut self, playlist: &crate::db::connection::Playlist) {
+    pub fn handle_refresh_playlist(&mut self, playlist: &crate::db::connection::Playlist) {
         if playlist.youtube_id.is_none() {
             self.set_error("Only imported playlists can be refreshed");
             return;
@@ -2455,59 +1066,46 @@ KeyCode::Enter => {
         let tx = self.playlist_tx.clone();
         let settings_tx = self.settings_tx.clone();
         let db = self.db.clone();
+        let svc = self.invidious_service.clone();
 
         tokio::spawn(async move {
-            let mut current_url = api_url.clone();
-            let mut attempts = 0;
-            loop {
-                let client = crate::api::invidious::InvidiousClient::new(&current_url);
-                match client.get_playlist(&youtube_id).await {
-                    Ok(details) => {
-                        match db.clear_imported_playlist(playlist_id) {
-                            Ok(_) => {
-                                for v in &details.videos {
-                                    let _ = db.sync_imported_playlist(
-                                        playlist_id,
-                                        &v.video_id,
-                                        &v.title,
-                                        v.author.as_deref(),
-                                    );
-                                }
-                                let _ = tx
-                                    .send(PlaylistResponse::Refreshed {
-                                        id: playlist_id,
-                                        videos: details.videos,
-                                    })
-                                    .await;
+            match svc.get_playlist(&youtube_id, &api_url).await {
+                Ok((details, url)) => {
+                    match db.clear_imported_playlist(playlist_id) {
+                        Ok(_) => {
+                            for v in &details.videos {
+                                let _ = db.sync_imported_playlist(
+                                    playlist_id,
+                                    &v.video_id,
+                                    &v.title,
+                                    v.author.as_deref(),
+                                );
                             }
-                            Err(e) => {
-                                let _ = tx
-                                    .send(PlaylistResponse::Error(format!("DB Error: {}", e)))
-                                    .await;
-                            }
+                            let _ = tx
+                                .send(PlaylistResponse::Refreshed {
+                                    id: playlist_id,
+                                    videos: details.videos,
+                                })
+                                .await;
                         }
-                        if current_url != api_url {
-                            let _ = settings_tx.send(current_url).await;
+                        Err(e) => {
+                            let _ = tx
+                                .send(PlaylistResponse::Error(format!("DB Error: {}", e)))
+                                .await;
                         }
-                        break;
                     }
-                    Err(crate::api::invidious::InvidiousError::BadInstance 
-                        | crate::api::invidious::InvidiousError::RequestFailed(_))
-                        if attempts < crate::api::health::instances().len() =>
-                    {
-                        current_url = crate::api::health::next_instance(&current_url).to_string();
-                        attempts += 1;
+                    if url != api_url {
+                        let _ = settings_tx.send(url).await;
                     }
-                    Err(e) => {
-                        let _ = tx.send(PlaylistResponse::Error(e.to_string())).await;
-                        break;
-                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(PlaylistResponse::Error(e.to_string())).await;
                 }
             }
         });
     }
 
-    fn handle_remove_from_playlist(&mut self, video: &crate::db::connection::PlaylistVideo) {
+    pub fn handle_remove_from_playlist(&mut self, video: &crate::db::connection::PlaylistVideo) {
         match self.db.remove_from_playlist(video.playlist_id, video.id) {
             Ok(_) => {
                 if let Ok(videos) = self.db.get_playlist_videos(video.playlist_id) {
@@ -2524,7 +1122,7 @@ KeyCode::Enter => {
         }
     }
 
-    fn handle_delete_playlist(&mut self, playlist: &crate::db::connection::Playlist) {
+    pub fn handle_delete_playlist(&mut self, playlist: &crate::db::connection::Playlist) {
         match self.db.delete_playlist(playlist.id) {
             Ok(_) => {
                 self.playlist_results = self.db.get_playlists().unwrap_or_default();
@@ -2537,101 +1135,70 @@ KeyCode::Enter => {
         }
     }
 
-    fn trigger_search(&mut self) {
+    pub fn trigger_search(&mut self) {
         let query = self.search_query.clone();
         let api_url = self.settings.api_instance_invidious.clone();
         let tx = self.search_tx.clone();
         let settings_tx = self.settings_tx.clone();
+        let svc = self.invidious_service.clone();
 
         self.is_searching = true;
         self.search_error = None;
 
         tokio::spawn(async move {
-            let mut current_url = api_url.clone();
-            let mut attempts = 0;
-            loop {
-                let client = crate::api::invidious::InvidiousClient::new(&current_url);
-                match client.search(&query).await {
-                    Ok(results) => {
-                        let _ = tx.send(SearchResponse::Success(results)).await;
-                        if current_url != api_url {
-                            let _ = settings_tx.send(current_url).await;
-                        }
-                        break;
+            match svc.search(&query, &api_url).await {
+                Ok((results, url)) => {
+                    let _ = tx.send(SearchResponse::Success(results)).await;
+                    if url != api_url {
+                        let _ = settings_tx.send(url).await;
                     }
-                    Err(crate::api::invidious::InvidiousError::BadInstance 
-                        | crate::api::invidious::InvidiousError::RequestFailed(_))
-                        if attempts < crate::api::health::instances().len() =>
-                    {
-                        current_url = crate::api::health::next_instance(&current_url).to_string();
-                        attempts += 1;
-                    }
-                    Err(e) => {
-                        let _ = tx.send(SearchResponse::Error(e.to_string())).await;
-                        break;
-                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(SearchResponse::Error(e.to_string())).await;
                 }
             }
         });
     }
 
-    #[allow(dead_code)]
-    fn get_selected_video_id(&self) -> Option<String> {
-        match self.mode {
-            AppMode::Main => None,
-            AppMode::Search => self
-                .list_state
-                .selected()
-                .and_then(|idx| self.search_results.get(idx))
-                .map(|v| v.video_id.clone()),
-            AppMode::History => self
-                .history_state
-                .selected()
-                .and_then(|idx| self.history_results.get(idx))
-                .map(|v| v.video_id.clone()),
-            AppMode::Saved => self
-                .saved_state
-                .selected()
-                .and_then(|idx| self.saved_results.get(idx))
-                .map(|v| v.video_id.clone()),
-            AppMode::Playlist => {
-                if !self.playlist_videos.is_empty() {
-                    self.playlist_videos_state
-                        .selected()
-                        .and_then(|idx| self.playlist_videos.get(idx))
-                        .map(|v| v.video_id.clone())
-                } else {
-                    None
-                }
-            }
-            AppMode::Settings => None,
-            AppMode::Downloads => None,
-        }
-    }
-
-    fn get_selected_video_meta(&self) -> Option<(String, String)> {
+    fn get_selected_video(&self) -> Option<SelectedVideo> {
         match self.mode {
             AppMode::Search => self
                 .list_state
                 .selected()
                 .and_then(|idx| self.search_results.get(idx))
-                .map(|v| (v.video_id.clone(), v.title.clone())),
+                .map(|v| SelectedVideo {
+                    video_id: v.video_id.clone(),
+                    title: v.title.clone(),
+                    channel: v.author.clone(),
+                }),
             AppMode::History => self
                 .history_state
                 .selected()
                 .and_then(|idx| self.history_results.get(idx))
-                .map(|v| (v.video_id.clone(), v.title.clone())),
+                .map(|v| SelectedVideo {
+                    video_id: v.video_id.clone(),
+                    title: v.title.clone(),
+                    channel: v.channel.clone(),
+                }),
             AppMode::Saved => self
                 .saved_state
                 .selected()
                 .and_then(|idx| self.saved_results.get(idx))
-                .map(|v| (v.video_id.clone(), v.title.clone())),
+                .map(|v| SelectedVideo {
+                    video_id: v.video_id.clone(),
+                    title: v.title.clone(),
+                    channel: v.channel.clone(),
+                }),
             AppMode::Playlist => {
                 if !self.playlist_videos.is_empty() {
                     self.playlist_videos_state
                         .selected()
                         .and_then(|idx| self.playlist_videos.get(idx))
-                        .map(|v| (v.video_id.clone(), v.title.clone()))
+                        .map(|v| SelectedVideo {
+                            video_id: v.video_id.clone(),
+                            title: v.title.clone(),
+                            channel: v.channel.clone(),
+                        })
                 } else {
                     None
                 }
@@ -2660,51 +1227,23 @@ KeyCode::Enter => {
         });
     }
 
-    fn handle_download_shortcut(&mut self) {
-        if let Some((video_id, title)) = self.get_selected_video_meta() {
-            self.pending_download_id = Some(video_id);
-            self.pending_download_title = Some(title);
+    pub fn handle_download_shortcut(&mut self) {
+        if let Some(video) = self.get_selected_video() {
+            self.pending_download_id = Some(video.video_id);
+            self.pending_download_title = Some(video.title);
             self.show_download_menu = true;
         } else {
             self.set_error("No video selected for download");
         }
     }
 
-    fn trigger_save(&mut self) {
-        let metadata = match self.mode {
-            AppMode::Search => self
-                .list_state
-                .selected()
-                .and_then(|idx| self.search_results.get(idx))
-                .map(|v| (v.video_id.clone(), v.title.clone(), v.author.clone())),
-            AppMode::History => self
-                .history_state
-                .selected()
-                .and_then(|idx| self.history_results.get(idx))
-                .map(|v| (v.video_id.clone(), v.title.clone(), v.channel.clone())),
-            AppMode::Saved => self
-                .saved_state
-                .selected()
-                .and_then(|idx| self.saved_results.get(idx))
-                .map(|v| (v.video_id.clone(), v.title.clone(), v.channel.clone())),
-            AppMode::Playlist => {
-                if !self.playlist_videos.is_empty() {
-                    self.playlist_videos_state
-                        .selected()
-                        .and_then(|idx| self.playlist_videos.get(idx))
-                        .map(|v| (v.video_id.clone(), v.title.clone(), v.channel.clone()))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-
-        if let Some((video_id, title, channel)) = metadata {
+    pub fn trigger_save(&mut self) {
+        if let Some(video) = self.get_selected_video() {
             let db = self.db.clone();
             let tx = self.saved_tx.clone();
+            let video_id = video.video_id.clone();
             tokio::spawn(async move {
-                match db.save_video(&video_id, &title, channel.as_deref()) {
+                match db.save_video(&video_id, &video.title, video.channel.as_deref()) {
                     Ok(_) => {
                         let _ = tx.send(SavedResponse::Success(video_id)).await;
                     }
@@ -2718,55 +1257,24 @@ KeyCode::Enter => {
         }
     }
 
-    fn trigger_add_to_playlist(&mut self) {
-        let metadata = match self.mode {
-            AppMode::Search => self
-                .list_state
-                .selected()
-                .and_then(|idx| self.search_results.get(idx))
-                .map(|v| (v.video_id.clone(), v.title.clone(), v.author.clone())),
-            AppMode::History => self
-                .history_state
-                .selected()
-                .and_then(|idx| self.history_results.get(idx))
-                .map(|v| (v.video_id.clone(), v.title.clone(), v.channel.clone())),
-            AppMode::Saved => self
-                .saved_state
-                .selected()
-                .and_then(|idx| self.saved_results.get(idx))
-                .map(|v| (v.video_id.clone(), v.title.clone(), v.channel.clone())),
-            AppMode::Playlist => {
-                if !self.playlist_videos.is_empty() {
-                    self.playlist_videos_state
-                        .selected()
-                        .and_then(|idx| self.playlist_videos.get(idx))
-                        .map(|v| (v.video_id.clone(), v.title.clone(), v.channel.clone()))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-
-        if let Some((video_id, title, channel)) = metadata {
+    pub fn trigger_add_to_playlist(&mut self) {
+        if let Some(video) = self.get_selected_video() {
             if self.mode == AppMode::Playlist && !self.playlist_videos.is_empty() {
                 if let Some(playlist_idx) = self.playlist_state.selected() {
                     if let Some(playlist) = self.playlist_results.get(playlist_idx) {
                         let db = self.db.clone();
                         let tx = self.playlist_add_tx.clone();
-                        let video_id = video_id.clone();
-                        let title = title.clone();
-                        let channel = channel.clone();
+                        let v = video.clone();
                         let playlist_id = playlist.id;
                         tokio::spawn(async move {
                             match db.add_to_playlist(
                                 playlist_id,
-                                &video_id,
-                                &title,
-                                channel.as_deref(),
+                                &v.video_id,
+                                &v.title,
+                                v.channel.as_deref(),
                             ) {
                                 Ok(_) => {
-                                    let _ = tx.send(PlaylistAddResponse::Success(video_id)).await;
+                                    let _ = tx.send(PlaylistAddResponse::Success(v.video_id)).await;
                                 }
                                 Err(e) => {
                                     let _ =
@@ -2779,7 +1287,7 @@ KeyCode::Enter => {
                 }
             }
 
-            self.pending_playlist_add = Some((video_id, title, channel));
+            self.pending_playlist_add = Some((video.video_id, video.title, video.channel));
             self.mode = AppMode::Playlist;
             self.playlist_results = self.db.get_playlists().unwrap_or_default();
             self.playlist_state = ListState::default();
@@ -2808,9 +1316,9 @@ KeyCode::Enter => {
                                 self.trigger_save();
                             }
                             2 => {
-                                if let Some((video_id, title)) = self.get_selected_video_meta() {
-                                    self.pending_download_id = Some(video_id);
-                                    self.pending_download_title = Some(title);
+                                if let Some(video) = self.get_selected_video() {
+                                    self.pending_download_id = Some(video.video_id);
+                                    self.pending_download_title = Some(video.title);
                                     self.show_download_menu = true;
                                 } else {
                                     self.set_error("No video selected for download");
@@ -2843,10 +1351,6 @@ KeyCode::Enter => {
                     .contains(ratatui::layout::Position::new(x, y))
                 {
                     self.active_block = ActiveBlock::Content;
-                    let relative_y = y.saturating_sub(self.content_area.y + 1);
-                    if relative_y < self.items.len() as u16 {
-                        self.list_state.select(Some(relative_y as usize));
-                    }
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
@@ -2863,12 +1367,26 @@ KeyCode::Enter => {
         }
     }
 
-    fn scroll_up(&mut self) {
+    pub fn scroll_list(state: &mut ListState, len: usize, delta: i64) {
+        if len == 0 {
+            return;
+        }
+        let i = match state.selected() {
+            Some(i) => {
+                let new = (i as i64 + delta).rem_euclid(len as i64) as usize;
+                new.min(len.saturating_sub(1))
+            }
+            None => 0,
+        };
+        state.select(Some(i));
+    }
+
+    pub fn scroll_up(&mut self) {
         if self.active_block == ActiveBlock::Sidebar {
             let i = match self.sidebar_state.selected() {
                 Some(i) => {
                     if i == 0 {
-                        self.sidebar_items.len() - 1
+                        self.sidebar_items.len().saturating_sub(1)
                     } else {
                         i - 1
                     }
@@ -2876,34 +1394,16 @@ KeyCode::Enter => {
                 None => 0,
             };
             self.sidebar_state.select(Some(i));
-        } else {
-            let i = match self.list_state.selected() {
-                Some(i) => {
-                    if i == 0 {
-                        self.items.len() - 1
-                    } else {
-                        i - 1
-                    }
-                }
-                None => 0,
-            };
-            self.list_state.select(Some(i));
         }
     }
 
-    fn scroll_down(&mut self) {
+    pub fn scroll_down(&mut self) {
         if self.active_block == ActiveBlock::Sidebar {
             let i = match self.sidebar_state.selected() {
-                Some(i) => (i + 1) % self.sidebar_items.len(),
+                Some(i) => (i + 1) % self.sidebar_items.len().max(1),
                 None => 0,
             };
             self.sidebar_state.select(Some(i));
-        } else {
-            let i = match self.list_state.selected() {
-                Some(i) => (i + 1) % self.items.len(),
-                None => 0,
-            };
-            self.list_state.select(Some(i));
         }
     }
 
@@ -2937,7 +1437,7 @@ KeyCode::Enter => {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.sidebar_items.is_empty()
     }
 
     pub fn current_view(&self) -> &str {
@@ -2945,96 +1445,6 @@ KeyCode::Enter => {
             .get(self.sidebar_state.selected().unwrap_or(0))
             .map(|s| s.as_str())
             .unwrap_or("Search")
-    }
-
-    fn render_error_overlay(&mut self, f: &mut ratatui::Frame) {
-        if let Some(ref error) = self.current_error {
-            let area = self.content_area;
-            let suggestion = self.current_suggestion.as_deref();
-            components::render_error(f, area, error, suggestion);
-        }
-    }
-
-    #[allow(dead_code)]
-    fn render_empty_state(&mut self, f: &mut ratatui::Frame) {
-        if self.items.is_empty() && !self.is_loading && self.current_error.is_none() {
-            let view = self.current_view();
-            let (title, message, icon) = match view {
-                "Search" => (
-                    "No Results",
-                    "Enter a search term to find videos",
-                    Some("🔍"),
-                ),
-                "History" => (
-                    "No History",
-                    "Start watching videos to build your history",
-                    Some("📜"),
-                ),
-                "Saved" => (
-                    "No Saved Videos",
-                    "Press 's' to save videos from search results",
-                    Some("⭐"),
-                ),
-                "Playlists" => (
-                    "No Playlists",
-                    "Create a playlist to organize your videos",
-                    Some("📋"),
-                ),
-                "Downloads" => (
-                    "No Downloads",
-                    "Download videos to watch offline",
-                    Some("⬇️"),
-                ),
-                _ => ("Empty", "No items to display", None),
-            };
-            components::render_empty_state(f, self.content_area, &self.theme, title, message, icon);
-        }
-    }
-
-    fn render_loading_overlay(&mut self, f: &mut ratatui::Frame) {
-        if self.is_loading {
-            components::render_loading(f, self.content_area, &self.loading_message);
-        }
-    }
-
-    fn render_delete_confirm(&self, f: &mut ratatui::Frame) {
-        use ratatui::style::Modifier;
-        let area = self.content_area;
-        let w = 48u16.min(area.width.saturating_sub(4));
-        let h = 7u16;
-        let popup = Rect {
-            x: area.x + (area.width.saturating_sub(w)) / 2,
-            y: area.y + (area.height.saturating_sub(h)) / 2,
-            width: w,
-            height: h,
-        };
-
-        let title = self
-            .pending_delete_index
-            .and_then(|i| self.downloads.get(i))
-            .map(|r| r.title.as_str())
-            .unwrap_or("file");
-
-        let lines = vec![
-            Line::from(Span::raw("")),
-            Line::from(vec![
-                Span::styled("  Delete \"", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(marquee(title, 30, 0)),
-                Span::styled("\"?", Style::default().add_modifier(Modifier::BOLD)),
-            ]),
-            Line::from(Span::raw("")),
-            Line::from(Span::styled("  This cannot be undone.", Style::default().add_modifier(Modifier::DIM))),
-            Line::from(Span::raw("")),
-            Line::from(Span::styled("  y/Y confirm  ·  n/N or Esc cancel", Style::default().add_modifier(Modifier::DIM))),
-        ];
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().add_modifier(Modifier::BOLD))
-            .title(" Delete file ");
-        let para = Paragraph::new(lines).block(block);
-        f.render_widget(Clear, popup);
-        f.render_widget(para, popup);
     }
 
     fn render_download_menu(&self, f: &mut ratatui::Frame) {
@@ -3076,7 +1486,7 @@ KeyCode::Enter => {
         f.render_widget(para, popup);
     }
 
-    fn play_downloaded(&mut self, rec: &DownloadRecord) {
+    pub fn play_downloaded(&mut self, rec: &DownloadRecord) {
         if !std::path::Path::new(&rec.path).exists() {
             self.set_error(format!("File not found: {}", rec.path));
             return;
@@ -3111,7 +1521,6 @@ KeyCode::Enter => {
 
     fn render_playback_bar(&self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         use ratatui::style::Modifier;
-        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let spin = SPINNER[self.anim_tick as usize % SPINNER.len()];
         let media = if self.playback_is_audio { "♪" } else { "▶" };
         let title = marquee(&self.playback_title, 40, self.anim_tick);
@@ -3120,10 +1529,10 @@ KeyCode::Enter => {
             PlaybackState::Loading => format!(" {} Loading {} {}…", spin, media, title),
             PlaybackState::Playing => {
                 if self.is_paused {
-                    format!(" ⏸ {} paused  ·  Space resume · ←/→ seek · </> prev/next · 9/0 vol", title)
+                    format!(" ⏸ {} paused  ·  Space resume · ←/→ seek · </> prev/next", title)
                 } else {
                     let secs = self.playback_started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
-                    format!(" {} {}  ·  {:02}:{:02}  ·  Space pause · ←/→ seek · </> prev/next · 9/0 vol",
+                    format!(" {} {}  ·  {:02}:{:02}  ·  Space pause · ←/→ seek · </> prev/next",
                         media, title, secs / 60, secs % 60)
                 }
             }
@@ -3144,7 +1553,6 @@ KeyCode::Enter => {
     fn render_download_bar(&self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         use ratatui::widgets::Gauge;
 
-        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let spin = SPINNER[self.anim_tick as usize % SPINNER.len()];
 
         let (label, pct) = match &self.download_bar_state {
@@ -3246,7 +1654,7 @@ fn downloads_file() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("youtui-rs").join("downloads.json"))
 }
 
-fn load_downloads() -> Vec<DownloadRecord> {
+pub fn load_downloads() -> Vec<DownloadRecord> {
     if let Some(p) = downloads_file() {
         if let Ok(s) = std::fs::read_to_string(&p) {
             if let Ok(v) = serde_json::from_str(&s) {
