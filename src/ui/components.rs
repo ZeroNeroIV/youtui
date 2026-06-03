@@ -42,13 +42,13 @@ pub fn render_sidebar(
     area: Rect,
     items: &[SidebarItem],
     selected: usize,
-    _theme: &Theme,
+    theme: &Theme,
     is_focused: bool,
 ) {
     let border_style = if is_focused {
-        Style::default().add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default()
+        Style::default().fg(theme.foreground)
     };
 
     let block = Block::default()
@@ -67,9 +67,12 @@ pub fn render_sidebar(
 
         let label = format!(" {} {}", item.icon, item.label);
         let style = if i == selected {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
             Style::default()
+                .fg(theme.selection_fg)
+                .bg(theme.selection_bg)
+                .add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().fg(theme.foreground)
         };
         let para = Paragraph::new(label).style(style);
         f.render_widget(para, row);
@@ -81,16 +84,16 @@ pub fn render_header(
     area: Rect,
     title: &str,
     subtitle: &str,
-    _theme: &Theme,
+    theme: &Theme,
 ) {
     let block = Block::default()
         .borders(Borders::BOTTOM)
         .padding(Padding::horizontal(1));
 
     let content = Line::from(vec![
-        Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(title, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
         Span::raw("  "),
-        Span::raw(subtitle),
+        Span::styled(subtitle, Style::default().fg(theme.secondary)),
     ]);
     let para = Paragraph::new(content).block(block);
     f.render_widget(para, area);
@@ -100,14 +103,14 @@ pub fn render_info_bar(
     f: &mut Frame,
     area: Rect,
     items: &[(&str, &str)],
-    _theme: &Theme,
+    theme: &Theme,
 ) {
     let spans: Vec<Span> = items
         .iter()
         .flat_map(|(key, val)| {
             vec![
-                Span::styled(format!(" {}: ", key), Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(val.to_string()),
+                Span::styled(format!(" {}: ", key), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(val.to_string(), Style::default().fg(theme.foreground)),
                 Span::raw("  "),
             ]
         })
@@ -123,14 +126,14 @@ pub fn render_item_card(
     area: Rect,
     title: &str,
     meta: &str,
-    _theme: &Theme,
+    theme: &Theme,
     is_selected: bool,
     is_focused: bool,
 ) {
     let border_style = if is_selected && is_focused {
-        Style::default().add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default()
+        Style::default().fg(theme.foreground)
     };
 
     let block = Block::default()
@@ -139,11 +142,14 @@ pub fn render_item_card(
         .padding(Padding::horizontal(1));
 
     let title_style = if is_selected && is_focused {
-        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-    } else if is_selected {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
         Style::default()
+            .fg(theme.selection_fg)
+            .bg(theme.selection_bg)
+            .add_modifier(Modifier::BOLD)
+    } else if is_selected {
+        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.foreground)
     };
 
     let content = vec![
@@ -159,7 +165,7 @@ pub fn render_item_card(
 pub fn render_empty_state(
     f: &mut Frame,
     area: Rect,
-    _theme: &Theme,
+    theme: &Theme,
     title: &str,
     message: &str,
     icon: Option<&str>,
@@ -167,11 +173,11 @@ pub fn render_empty_state(
     let icon_str = icon.unwrap_or("·");
     let content = vec![
         Line::from(""),
-        Line::from(Span::raw(icon_str)),
+        Line::from(Span::styled(icon_str, Style::default().fg(theme.secondary))),
         Line::from(""),
-        Line::from(Span::styled(title, Style::default().add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(title, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))),
         Line::from(""),
-        Line::from(Span::raw(message)),
+        Line::from(Span::styled(message, Style::default().fg(theme.foreground))),
     ];
     let para = Paragraph::new(content).alignment(Alignment::Center);
     f.render_widget(para, area);
@@ -213,8 +219,10 @@ pub fn render_error(f: &mut Frame, area: Rect, message: &str, suggestion: Option
     f.render_widget(para, popup);
 }
 
-pub fn render_divider(f: &mut Frame, area: Rect, _theme: &Theme, _direction: Direction) {
-    let block = Block::default().borders(Borders::BOTTOM);
+pub fn render_divider(f: &mut Frame, area: Rect, theme: &Theme, _direction: Direction) {
+    let block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::default().fg(theme.secondary));
     f.render_widget(block, area);
 }
 

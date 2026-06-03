@@ -110,16 +110,9 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
 }
 
 pub fn handle_events(app: &mut App, key: KeyCode) {
-    let max = ROWS.len().saturating_sub(1);
     match key {
-        KeyCode::Up => {
-            let i = app.settings_state.selected().unwrap_or(0).saturating_sub(1);
-            app.settings_state.select(Some(i));
-        }
-        KeyCode::Down => {
-            let i = (app.settings_state.selected().unwrap_or(0) + 1).min(max);
-            app.settings_state.select(Some(i));
-        }
+        KeyCode::Up => App::scroll_list(&mut app.settings_state, ROWS.len(), -1),
+        KeyCode::Down => App::scroll_list(&mut app.settings_state, ROWS.len(), 1),
         KeyCode::Enter => {
             let idx = app.settings_state.selected().unwrap_or(0);
             if let Some(&row) = ROWS.get(idx) {

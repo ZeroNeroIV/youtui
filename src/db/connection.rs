@@ -1,102 +1,42 @@
+pub use crate::domain::models::{HistoryEntry, Playlist, PlaylistVideo, SavedVideo};
+use crate::error::AppError;
+use crate::ports::repositories::{HistoryRepository, PlaylistRepository, SavedRepository};
+pub use crate::domain::filter::Filterable;
 use rusqlite::{Connection, Result};
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tracing::info;
-
-pub trait Filterable {
-    fn matches_query(&self, query: &str) -> bool;
-}
-
-impl Filterable for HistoryEntry {
-    fn matches_query(&self, query: &str) -> bool {
-        let q = query.to_lowercase();
-        self.title.to_lowercase().contains(&q)
-            || self.channel.as_ref().map(|c| c.to_lowercase().contains(&q)).unwrap_or(false)
-            || self.video_id.to_lowercase().contains(&q)
-    }
-}
-
-impl Filterable for SavedVideo {
-    fn matches_query(&self, query: &str) -> bool {
-        let q = query.to_lowercase();
-        self.title.to_lowercase().contains(&q)
-            || self.channel.as_ref().map(|c| c.to_lowercase().contains(&q)).unwrap_or(false)
-            || self.video_id.to_lowercase().contains(&q)
-    }
-}
 
 pub struct Database {
     conn: Mutex<Connection>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistoryEntry {
-    pub id: i64,
-    pub video_id: String,
-    pub title: String,
-    pub channel: Option<String>,
-    pub watched_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SavedVideo {
-    pub id: i64,
-    pub video_id: String,
-    pub title: String,
-    pub channel: Option<String>,
-    pub saved_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Playlist {
-    pub id: i64,
-    pub name: String,
-    pub created_at: String,
-    pub is_imported: bool,
-    pub youtube_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlaylistVideo {
-    pub id: i64,
-    pub playlist_id: i64,
-    pub video_id: String,
-    pub title: String,
-    pub channel: Option<String>,
-    pub position: i32,
-}
-
-impl Filterable for Playlist {
-    fn matches_query(&self, query: &str) -> bool {
-        self.name.to_lowercase().contains(&query.to_lowercase())
-    }
-}
-
-impl Filterable for PlaylistVideo {
-    fn matches_query(&self, query: &str) -> bool {
-        let q = query.to_lowercase();
-        self.title.to_lowercase().contains(&q)
-            || self.channel.as_ref().map(|c| c.to_lowercase().contains(&q)).unwrap_or(false)
-            || self.video_id.to_lowercase().contains(&q)
-    }
-}
-
 impl Database {
     pub fn new() -> Result<Self> {
-        let db_path = if let Some(data_dir) = dirs::data_dir() {
-            let dir = data_dir.join("youtui-rs");
-            std::fs::create_dir_all(&dir).ok();
-            dir.join("youtui.db")
-        } else {
-            PathBuf::from("youtui.db")
-        };
+        let db_path = Self::default_db_path();
+        Self::with_path(db_path)
+    }
+
+    pub fn with_path(db_path: PathBuf) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
         let conn = Connection::open(&db_path)?;
         let db = Self {
             conn: Mutex::new(conn),
         };
         db.run_migrations()?;
         Ok(db)
+    }
+
+    fn default_db_path() -> PathBuf {
+        if let Some(data_dir) = dirs::data_dir() {
+            let dir = data_dir.join("youtui-rs");
+            std::fs::create_dir_all(&dir).ok();
+            dir.join("youtui.db")
+        } else {
+            PathBuf::from("youtui.db")
+        }
     }
 
     fn run_migrations(&self) -> Result<()> {
@@ -409,5 +349,87 @@ impl Database {
             [playlist_id],
         )?;
         Ok(())
+    }
+}
+
+impl HistoryRepository for Database {
+    fn add_to_history(&self, video_id: &str, title: &str, channel: Option<&str>) -> std::result::Result<i64, AppError> {
+        Ok(self.add_to_history(video_id, title, channel)?)
+    }
+
+    fn get_history(&self, limit: i64) -> std::result::Result<Vec<HistoryEntry>, AppError> {
+        Ok(self.get_history(limit)?)
+    }
+
+    fn clear_history(&self) -> std::result::Result<(), AppError> {
+        Ok(self.clear_history()?)
+    }
+}
+
+impl SavedRepository for Database {
+    fn save_video(&self, video_id: &str, title: &str, channel: Option<&str>) -> std::result::Result<i64, AppError> {
+        Ok(self.save_video(video_id, title, channel)?)
+    }
+
+    fn get_saved_videos(&self) -> std::result::Result<Vec<SavedVideo>, AppError> {
+        Ok(self.get_saved_videos()?)
+    }
+
+    fn unsave_video(&self, video_id: &str) -> std::result::Result<(), AppError> {
+        Ok(self.unsave_video(video_id)?)
+    }
+}
+
+impl PlaylistRepository for Database {
+    fn create_playlist(&self, name: &str) -> std::result::Result<i64, AppError> {
+        Ok(self.create_playlist(name)?)
+    }
+
+    fn get_playlists(&self) -> std::result::Result<Vec<Playlist>, AppError> {
+        Ok(self.get_playlists()?)
+    }
+
+    fn delete_playlist(&self, id: i64) -> std::result::Result<(), AppError> {
+        Ok(self.delete_playlist(id)?)
+    }
+
+    fn add_to_playlist(
+        &self,
+        playlist_id: i64,
+        video_id: &str,
+        title: &str,
+        channel: Option<&str>,
+    ) -> std::result::Result<i64, AppError> {
+        Ok(self.add_to_playlist(playlist_id, video_id, title, channel)?)
+    }
+
+    fn get_playlist_videos(&self, playlist_id: i64) -> std::result::Result<Vec<PlaylistVideo>, AppError> {
+        Ok(self.get_playlist_videos(playlist_id)?)
+    }
+
+    fn remove_from_playlist(&self, playlist_id: i64, video_id: i64) -> std::result::Result<(), AppError> {
+        Ok(self.remove_from_playlist(playlist_id, video_id)?)
+    }
+
+    fn create_imported_playlist(&self, name: &str, youtube_id: &str) -> std::result::Result<i64, AppError> {
+        Ok(self.create_imported_playlist(name, youtube_id)?)
+    }
+
+    fn get_playlist_by_youtube_id(&self, youtube_id: &str) -> std::result::Result<Option<Playlist>, AppError> {
+        Ok(self.get_playlist_by_youtube_id(youtube_id)?)
+    }
+
+    fn sync_imported_playlist(
+        &self,
+        playlist_id: i64,
+        video_id: &str,
+        title: &str,
+        channel: Option<&str>,
+    ) -> std::result::Result<i64, AppError> {
+        Ok(self.sync_imported_playlist(playlist_id, video_id, title, channel)?)
+    }
+
+    fn clear_imported_playlist(&self, playlist_id: i64) -> std::result::Result<(), AppError> {
+        Ok(self.clear_imported_playlist(playlist_id)?)
     }
 }

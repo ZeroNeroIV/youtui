@@ -1,4 +1,4 @@
 pub mod app;
 pub mod components;
-pub mod settings;
+pub mod screens;
 pub mod theme;
