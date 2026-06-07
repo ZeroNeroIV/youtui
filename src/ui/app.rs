@@ -467,6 +467,7 @@ impl App {
         while let Ok(response) = self.playlist_rx.try_recv() {
             match response {
                 PlaylistResponse::Imported { id, .. } => {
+                    self.clear_loading();
                     self.playlist_results = self.db.get_playlists().unwrap_or_default();
                     if let Ok(videos) = self.db.get_playlist_videos(id) {
                         self.playlist_videos = videos;
@@ -478,6 +479,7 @@ impl App {
                     }
                 }
                 PlaylistResponse::Refreshed { id, .. } => {
+                    self.clear_loading();
                     if let Ok(videos) = self.db.get_playlist_videos(id) {
                         self.playlist_videos = videos;
                         self.playlist_videos_state = ListState::default();
@@ -488,6 +490,7 @@ impl App {
                     }
                 }
                 PlaylistResponse::Error(e) => {
+                    self.clear_loading();
                     self.set_error(e);
                 }
             }
@@ -974,6 +977,8 @@ impl App {
             }
         };
 
+        self.set_loading("Importing playlist...");
+
         let api_url = self.settings.api_instance_invidious.clone();
         let tx = self.playlist_tx.clone();
         let settings_tx = self.settings_tx.clone();
@@ -981,8 +986,36 @@ impl App {
         let svc = self.invidious_service.clone();
 
         tokio::spawn(async move {
-            match svc.get_playlist(&playlist_id, &api_url).await {
+            let playlist_result = match svc.get_playlist(&playlist_id, &api_url).await {
                 Ok((details, url)) => {
+                    if url != api_url {
+                        let _ = settings_tx.send(url).await;
+                    }
+                    Ok(details)
+                }
+                Err(_) => {
+                    let pid = playlist_id.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        crate::api::ytdlp::YtdlpWrapper::get_playlist(&pid)
+                    })
+                    .await
+                    {
+                        Ok(Ok(yt)) => Ok(crate::api::invidious::PlaylistDetails {
+                            title: yt.title,
+                            videos: yt.entries.into_iter().map(|e| crate::api::invidious::PlaylistVideo {
+                                video_id: e.video_id,
+                                title: e.title,
+                                author: e.uploader,
+                            }).collect(),
+                        }),
+                        Ok(Err(e)) => Err(format!("yt-dlp: {}", e)),
+                        Err(_) => Err("yt-dlp task failed".to_string()),
+                    }
+                }
+            };
+
+            match playlist_result {
+                Ok(details) => {
                     match db.create_imported_playlist(&details.title, &playlist_id) {
                         Ok(id) => {
                             for v in &details.videos {
@@ -1006,12 +1039,9 @@ impl App {
                                 .await;
                         }
                     }
-                    if url != api_url {
-                        let _ = settings_tx.send(url).await;
-                    }
                 }
                 Err(e) => {
-                    let _ = tx.send(PlaylistResponse::Error(e.to_string())).await;
+                    let _ = tx.send(PlaylistResponse::Error(e)).await;
                 }
             }
         });
@@ -1068,9 +1098,39 @@ impl App {
         let db = self.db.clone();
         let svc = self.invidious_service.clone();
 
+        self.set_loading("Refreshing playlist...");
+
         tokio::spawn(async move {
-            match svc.get_playlist(&youtube_id, &api_url).await {
+            let playlist_result = match svc.get_playlist(&youtube_id, &api_url).await {
                 Ok((details, url)) => {
+                    if url != api_url {
+                        let _ = settings_tx.send(url).await;
+                    }
+                    Ok(details)
+                }
+                Err(_) => {
+                    let yid = youtube_id.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        crate::api::ytdlp::YtdlpWrapper::get_playlist(&yid)
+                    })
+                    .await
+                    {
+                        Ok(Ok(yt)) => Ok(crate::api::invidious::PlaylistDetails {
+                            title: yt.title,
+                            videos: yt.entries.into_iter().map(|e| crate::api::invidious::PlaylistVideo {
+                                video_id: e.video_id,
+                                title: e.title,
+                                author: e.uploader,
+                            }).collect(),
+                        }),
+                        Ok(Err(e)) => Err(format!("yt-dlp: {}", e)),
+                        Err(_) => Err("yt-dlp task failed".to_string()),
+                    }
+                }
+            };
+
+            match playlist_result {
+                Ok(details) => {
                     match db.clear_imported_playlist(playlist_id) {
                         Ok(_) => {
                             for v in &details.videos {
@@ -1094,12 +1154,9 @@ impl App {
                                 .await;
                         }
                     }
-                    if url != api_url {
-                        let _ = settings_tx.send(url).await;
-                    }
                 }
                 Err(e) => {
-                    let _ = tx.send(PlaylistResponse::Error(e.to_string())).await;
+                    let _ = tx.send(PlaylistResponse::Error(e)).await;
                 }
             }
         });
