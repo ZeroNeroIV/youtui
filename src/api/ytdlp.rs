@@ -22,6 +22,19 @@ pub struct YtdlpFormat {
     pub url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct YtdlpPlaylistEntry {
+    pub video_id: String,
+    pub title: String,
+    pub uploader: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct YtdlpPlaylist {
+    pub title: String,
+    pub entries: Vec<YtdlpPlaylistEntry>,
+}
+
 pub struct YtdlpWrapper;
 
 impl YtdlpWrapper {
@@ -55,6 +68,45 @@ impl YtdlpWrapper {
         }
 
         Ok(url)
+    }
+
+    pub fn get_playlist(playlist_id: &str) -> Result<YtdlpPlaylist, YtdlpError> {
+        let url = format!("https://www.youtube.com/playlist?list={}", playlist_id);
+        let output = Command::new("yt-dlp")
+            .args([
+                "--flat-playlist",
+                "-J",
+                "--no-warnings",
+                &url,
+            ])
+            .output()
+            .map_err(|_| YtdlpError::NotInstalled)?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            if stderr.contains("not available") || stderr.contains("does not exist") || stderr.contains("Private video") {
+                return Err(YtdlpError::NotFound(playlist_id.to_string()));
+            }
+            return Err(YtdlpError::Process(stderr));
+        }
+
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|e| YtdlpError::Parse(e.to_string()))?;
+
+        let title = json["title"].as_str().unwrap_or("Imported Playlist").to_string();
+        let entries = json["entries"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .filter_map(|e| {
+                let video_id = e["id"].as_str()?.to_string();
+                let title = e["title"].as_str().unwrap_or("Unknown").to_string();
+                let uploader = e["uploader"].as_str().map(|s| s.to_string());
+                Some(YtdlpPlaylistEntry { video_id, title, uploader })
+            })
+            .collect();
+
+        Ok(YtdlpPlaylist { title, entries })
     }
 
     pub fn get_formats(video_id: &str) -> Result<Vec<YtdlpFormat>, YtdlpError> {
